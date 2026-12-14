@@ -1,0 +1,22 @@
+{
+  "name": "@aquifer-labs/piaduct",
+  "version": "0.1.0",
+  "description": "Minimalist, zero-bloat Pi agent harness with profile overlays, deterministic guardrails, virtual-model routing, and Artesian memory lifecycle.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check:leaks": "./scripts/check-leaks.sh"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.10.0"
+  }
+}

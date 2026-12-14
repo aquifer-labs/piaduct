@@ -1,0 +1,31 @@
+{
+  "profileName": "personal",
+  "profileKind": "personal",
+  "allowedProviders": [],
+  "blockedProviders": [
+    "anthropic-oauth"
+  ],
+  "router": {
+    "defaultMode": "google",
+    "primaryProvider": "google-ai-ultra",
+    "primaryHeavyModel": "gemini-4-neon",
+    "primaryMediumModel": "gemini-4-carbon",
+    "primaryFastModel": "gemini-3.5-flash-lite",
+    "workerProvider": "openai-codex",
+    "workerModel": "gpt-6.3-astra",
+    "localProvider": "lmstudio",
+    "localModel": "qwen3.5-9b"
+  },
+  "protectedPaths": [
+    "~/Documents/sensitive-archive"
+  ],
+  "blockRouteChange": true,
+  "denyOverlayFiles": [],
+  "toolResultMaxChars": 24000,
+  "artesian": {
+    "enabled": true,
+    "binary": "artesian",
+    "anchorOnCompact": true,
+    "dreamOnCompact": false
+  }
+}

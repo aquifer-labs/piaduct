@@ -1,0 +1,12 @@
+.DS_Store
+node_modules/
+*.log
+.env
+.env.*
+auth.json
+*.local.json
+profiles/*.local.json
+!profiles/*.example.json
+.pi/
+scratch/
+spill/

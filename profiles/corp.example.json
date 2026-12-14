@@ -1,0 +1,28 @@
+{
+  "profileName": "corp",
+  "profileKind": "corporate",
+  "allowedProviders": [],
+  "blockedProviders": [
+    "google-ai-ultra"
+  ],
+  "router": {
+    "defaultMode": "codex",
+    "primaryProvider": "openai-codex",
+    "workerProvider": "openai-codex",
+    "workerModel": "gpt-6.3-astra",
+    "localProvider": "lmstudio",
+    "localModel": "qwen3.5-9b"
+  },
+  "protectedPaths": [],
+  "blockRouteChange": false,
+  "denyOverlayFiles": [
+    "${CORP_CONTEXT_HUB_ROOT}/hooks/codex-deny-overlay.json"
+  ],
+  "toolResultMaxChars": 24000,
+  "artesian": {
+    "enabled": true,
+    "binary": "artesian",
+    "anchorOnCompact": true,
+    "dreamOnCompact": false
+  }
+}

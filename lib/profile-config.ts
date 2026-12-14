@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export type ProfileKind = "personal" | "corporate";
+export type RouterMode = "google" | "hybrid" | "codex" | "local";
+
+export interface RouterProfileConfig {
+  defaultMode?: RouterMode;
+  primaryProvider?: string;
+  primaryHeavyModel?: string;
+  primaryMediumModel?: string;
+  primaryFastModel?: string;
+  workerProvider?: string;
+  workerModel?: string;
+  localProvider?: string;
+  localModel?: string;
+}
+
+export interface ArtesianProfileConfig {
+  enabled?: boolean;
+  binary?: string;
+  anchorOnCompact?: boolean;
+  dreamOnCompact?: boolean;
+}
+
+export interface PiaductProfileConfig {
+  profileName: string;
+  profileKind: ProfileKind;
+  allowedProviders?: string[];
+  blockedProviders?: string[];
+  router?: RouterProfileConfig;
+  protectedPaths?: string[];
+  blockRouteChange?: boolean;
+  denyOverlayFiles?: string[];
+  toolResultMaxChars?: number;
+  artesian?: ArtesianProfileConfig;
+}
+
+/** Expand leading `~/` and `${VAR}` placeholders against the provided env map. */
+export function expandEnvAndHome(
+  raw: string,
+  env: Record<string, string | undefined> = process.env,
+): { value: string; missingVars: string[] } {
+  const missingVars: string[] = [];
+  let expanded = raw.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_m, key) => {
+    const v = env[key];
+    if (v === undefined || v === "") {
+      missingVars.push(key);
+      return "";
+    }
+    return v;
+  });
+  if (expanded.startsWith("~/")) {
+    expanded = path.join(env.HOME || os.homedir(), expanded.slice(2));
+  } else if (expanded === "~") {
+    expanded = env.HOME || os.homedir();
+  }
+  return { value: expanded, missingVars };
+}
+
+export function defaultProfileConfig(
+  profileName = "personal",
+  profileKind: ProfileKind = "personal",
+): PiaductProfileConfig {
+  return {
+    profileName,
+    profileKind,
+    allowedProviders: [],
+    blockedProviders: profileKind === "corporate" ? ["google-ai-ultra"] : [],
+    router: {
+      defaultMode: profileKind === "corporate" ? "codex" : "google",
+      primaryProvider: profileKind === "corporate" ? "openai-codex" : "google-ai-ultra",
+      primaryHeavyModel: "gemini-4-neon",
+      primaryMediumModel: "gemini-4-carbon",
+      primaryFastModel: "gemini-3.5-flash-lite",
+      workerProvider: "openai-codex",
+      workerModel: "gpt-6.3-astra",
+      localProvider: "lmstudio",
+      localModel: "qwen3.5-9b",
+    },
+    protectedPaths: [],
+    blockRouteChange: false,
+    denyOverlayFiles: [],
+    toolResultMaxChars: 24_000,
+    artesian: {
+      enabled: true,
+      binary: "artesian",
+      anchorOnCompact: true,
+      dreamOnCompact: false,
+    },
+  };
+}
+
+/** Load profile config from `PIADUCT_PROFILE_CONFIG` (if present), merging safe defaults. */
+export function loadProfileConfig(
+  env: Record<string, string | undefined> = process.env,
+): { config: PiaductProfileConfig; warnings: string[] } {
+  const profileName = env.PIADUCT_PROFILE?.trim() || "personal";
+  const inferredKind: ProfileKind =
+    profileName === "personal" || profileName === "home" ? "personal" : "corporate";
+  const defaults = defaultProfileConfig(profileName, inferredKind);
+  const warnings: string[] = [];
+
+  const configPathRaw = env.PIADUCT_PROFILE_CONFIG?.trim();
+  if (!configPathRaw) {
+    return { config: defaults, warnings };
+  }
+
+  const { value: configPath } = expandEnvAndHome(configPathRaw, env);
+  if (!fs.existsSync(configPath)) {
+    return { config: defaults, warnings };
+  }
+
+  try {
+    const parsed = JSON.parse(fs.readFileSync(configPath, "utf8")) as Partial<PiaductProfileConfig>;
+    const profileKind: ProfileKind =
+      parsed.profileKind === "corporate" || parsed.profileKind === "personal"
+        ? parsed.profileKind
+        : defaults.profileKind;
+
+    const base = defaultProfileConfig(parsed.profileName || profileName, profileKind);
+    const merged: PiaductProfileConfig = {
+      ...base,
+      ...parsed,
+      profileName: parsed.profileName || base.profileName,
+      profileKind,
+      allowedProviders: Array.isArray(parsed.allowedProviders)
+        ? parsed.allowedProviders
+        : base.allowedProviders,
+      blockedProviders: Array.isArray(parsed.blockedProviders)
+        ? parsed.blockedProviders
+        : base.blockedProviders,
+      protectedPaths: Array.isArray(parsed.protectedPaths)
+        ? parsed.protectedPaths.map((p) => expandEnvAndHome(p, env).value).filter(Boolean)
+        : base.protectedPaths,
+      denyOverlayFiles: Array.isArray(parsed.denyOverlayFiles)
+        ? parsed.denyOverlayFiles
+        : base.denyOverlayFiles,
+      router: {
+        ...base.router,
+        ...(parsed.router || {}),
+      },
+      artesian: {
+        ...base.artesian,
+        ...(parsed.artesian || {}),
+      },
+    };
+    return { config: merged, warnings };
+  } catch (err) {
+    warnings.push(
+      `Failed to parse Piaduct profile config at ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return { config: defaults, warnings };
+  }
+}
+
+export function isProviderAllowed(
+  provider: string,
+  config: Pick<PiaductProfileConfig, "allowedProviders" | "blockedProviders">,
+): { allowed: boolean; reason?: string } {
+  const normalized = provider.trim().toLowerCase();
+  const blocked = (config.blockedProviders || []).map((p) => p.trim().toLowerCase());
+  if (blocked.includes(normalized)) {
+    return {
+      allowed: false,
+      reason: `Provider "${provider}" is blocked in this Piaduct profile.`,
+    };
+  }
+  const allowedList = (config.allowedProviders || [])
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  if (allowedList.length > 0 && !allowedList.includes(normalized)) {
+    return {
+      allowed: false,
+      reason: `Provider "${provider}" is not in allowedProviders (${allowedList.join(", ")}).`,
+    };
+  }
+  return { allowed: true };
+}

@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+set -euo pipefail
+
+if [ "$#" -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+  cat <<'EOF'
+Usage: piaduct <profile> [pi args...]
+
+Launches Pi with an isolated profile directory (PI_CODING_AGENT_DIR),
+session store, Piaduct profile policy, and Artesian config.
+
+Environment overrides:
+  PIADUCT_PROFILES_ROOT   Default: ~/.pi/profiles
+  PIADUCT_CONFIG_ROOT     Default: ${XDG_CONFIG_HOME:-~/.config}/piaduct/profiles
+  ARTESIAN_CONFIG         Default: ${XDG_CONFIG_HOME:-~/.config}/artesian/<profile>.toml (if present)
+  PI_BIN                  Default: ~/.local/bin/pi or `pi` on PATH
+EOF
+  exit 0
+fi
+
+PROFILE="$1"
+shift
+
+case "$PROFILE" in
+  *[!/A-Za-z0-9._-]*|"")
+    echo "piaduct: invalid profile name '$PROFILE'" >&2
+    exit 2
+    ;;
+esac
+
+XDG_CFG="${XDG_CONFIG_HOME:-$HOME/.config}"
+PROFILES_ROOT="${PIADUCT_PROFILES_ROOT:-$HOME/.pi/profiles}"
+CONFIG_ROOT="${PIADUCT_CONFIG_ROOT:-$XDG_CFG/piaduct/profiles}"
+
+export PIADUCT_PROFILE="$PROFILE"
+export PI_CODING_AGENT_DIR="$PROFILES_ROOT/$PROFILE"
+export PI_CODING_AGENT_SESSION_DIR="$PI_CODING_AGENT_DIR/sessions"
+
+mkdir -p "$PI_CODING_AGENT_DIR" "$PI_CODING_AGENT_SESSION_DIR"
+
+PROFILE_JSON="$CONFIG_ROOT/$PROFILE.json"
+if [ -f "$PROFILE_JSON" ] && [ -z "${PIADUCT_PROFILE_CONFIG:-}" ]; then
+  export PIADUCT_PROFILE_CONFIG="$PROFILE_JSON"
+fi
+
+if [ -z "${ARTESIAN_CONFIG:-}" ]; then
+  ARTESIAN_PROFILE_TOML="$XDG_CFG/artesian/$PROFILE.toml"
+  if [ -f "$ARTESIAN_PROFILE_TOML" ]; then
+    export ARTESIAN_CONFIG="$ARTESIAN_PROFILE_TOML"
+  fi
+fi
+
+PI_EXEC="${PI_BIN:-}"
+if [ -z "$PI_EXEC" ]; then
+  if [ -x "$HOME/.local/bin/pi" ]; then
+    PI_EXEC="$HOME/.local/bin/pi"
+  else
+    PI_EXEC="$(command -v pi || true)"
+  fi
+fi
+
+if [ -z "$PI_EXEC" ] || [ ! -x "$PI_EXEC" ]; then
+  echo "piaduct: cannot find executable 'pi' binary" >&2
+  exit 127
+fi
+
+exec "$PI_EXEC" "$@"
