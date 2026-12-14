@@ -3,13 +3,14 @@
   "profileKind": "corporate",
   "allowedProviders": [],
   "blockedProviders": [
-    "google-ai-ultra",
-    "google-vertex",
     "anthropic-oauth"
   ],
   "router": {
-    "defaultMode": "codex",
-    "primaryProvider": "openai-codex",
+    "defaultMode": "google",
+    "primaryProvider": "google-ai-ultra",
+    "primaryOrchestratorModel": "gemini-4-neon",
+    "primaryDailyModel": "gemini-4-hydrogen",
+    "primaryFastModel": "gemini-3.5-flash-lite",
     "workerProvider": "openai-codex",
     "workerModel": "gpt-6.2-sol",
     "workerStructuredModel": "gpt-6.1-terra",
@@ -17,7 +18,7 @@
     "judgeProvider": "openai-codex",
     "judgeModel": "gpt-6.3-astra",
     "localProvider": "lmstudio",
-    "localModel": "qwen3.5-9b"
+    "localModel": "gemma-4-e4b-it"
   },
   "protectedPaths": [],
   "blockRouteChange": false,

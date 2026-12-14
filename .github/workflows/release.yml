@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: Apache-2.0
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to package and publish (e.g. v0.0.1)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+      - name: Skip if release archive already published for this tag
+        id: published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          version="${TAG#v}"
+          asset="piaduct-${version}.tar.gz"
+          if gh release view "$TAG" --repo "${{ github.repository }}" \
+               --json assets --jq '.assets[].name' 2>/dev/null | grep -qx "$asset"; then
+            echo "$asset is already published; leaving it untouched"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@v4
+        if: steps.published.outputs.skip != 'true'
+        with:
+          node-version: 24
+      - name: Verify package.json version matches tag
+        if: steps.published.outputs.skip != 'true'
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="${TAG#v}"
+          actual="$(node -e "process.stdout.write(JSON.parse(require('fs').readFileSync('package.json','utf8')).version)")"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::package.json version ($actual) does not match tag version ($expected)"
+            exit 1
+          fi
+      - name: Run CI checks
+        if: steps.published.outputs.skip != 'true'
+        run: npm run ci
+      - name: Package + checksum
+        if: steps.published.outputs.skip != 'true'
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          archive="piaduct-${version}.tar.gz"
+          git archive --format=tar.gz --prefix="piaduct-${version}/" -o "$archive" HEAD
+          sha256sum "$archive" | tee "${archive}.sha256"
+      - uses: softprops/action-gh-release@v2
+        if: steps.published.outputs.skip != 'true'
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          overwrite_files: false
+          files: |
+            piaduct-*.tar.gz
+            piaduct-*.tar.gz.sha256

@@ -42,8 +42,15 @@ Inside Pi:
 ## Tests & Hygiene
 
 ```bash
-npm test
-npm run check:leaks
+npm run ci
 ```
+
+This runs `npm test`, `npm run check:leaks`, and `npm run test:governance`.
+
+## Community & Governance
+
+- [CONTRIBUTING.md](CONTRIBUTING.md) — issue triage, regression evidence, `npm run ci`, and DCO sign-off (`git commit -s`)
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Contributor Covenant 2.1
+- [SECURITY.md](SECURITY.md) — private vulnerability reporting and security boundaries
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/PHASE2-HANDOFF.md](docs/PHASE2-HANDOFF.md).
