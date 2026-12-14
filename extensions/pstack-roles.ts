@@ -25,19 +25,34 @@ export function formatRoleMatrix(config: PiaductProfileConfig): string {
   const r = config.router || {};
   const primary = r.primaryProvider || "google-ai-ultra";
   const primaryAllowed = isProviderAllowed(primary, config).allowed;
-  const architectTarget = primaryAllowed
-    ? `${primary}/${r.primaryHeavyModel || "gemini-4-neon"}`
-    : `${r.workerProvider || "openai-codex"}/${r.workerModel || "gpt-6.3-astra"}`;
-  const workerTarget = `${r.workerProvider || "openai-codex"}/${r.workerModel || "gpt-6.3-astra"}`;
-  const fastTarget = primaryAllowed
-    ? `${primary}/${r.primaryFastModel || "gemini-3.5-flash-lite"}`
-    : `${r.localProvider || "lmstudio"}/${r.localModel || "qwen3.5-9b"}`;
+  const workerProv = r.workerProvider || "openai-codex";
+  const workerSol = r.workerModel || "gpt-6.2-sol";
+  const workerTerra = r.workerStructuredModel || "gpt-6.1-terra";
+  const workerLuna = r.workerFastModel || "gpt-6-luna";
+  const judgeProv = r.judgeProvider || workerProv;
+  const judgeAstra = r.judgeModel || "gpt-6.3-astra";
+
+  const orchestrator = primaryAllowed
+    ? `${primary}/${r.primaryOrchestratorModel || r.primaryHeavyModel || "gemini-4-neon"}:high`
+    : `${workerProv}/${workerSol}:xhigh`;
+  const daily = primaryAllowed
+    ? `${primary}/${r.primaryDailyModel || "gemini-4-hydrogen"}:high`
+    : `${workerProv}/${workerTerra}:high`;
+  const executor = `${workerProv}/${workerSol}:high|xhigh`;
+  const structured = `${workerProv}/${workerTerra}:high / ${workerLuna}:medium`;
+  const judge = `${judgeProv}/${judgeAstra}:high|xhigh (manual /router judge only)`;
+  const fast = primaryAllowed
+    ? `${primary}/${r.primaryFastModel || "gemini-3.5-flash-lite"}:low | ${r.localProvider || "lmstudio"}/${r.localModel || "qwen3.5-9b"}`
+    : `${workerProv}/${workerLuna}:medium | ${r.localProvider || "lmstudio"}/${r.localModel || "qwen3.5-9b"}`;
 
   return [
     `Piaduct role map (profile: ${config.profileName}):`,
-    `  architect / reviewer / interrogate : ${architectTarget}`,
-    `  worker / executor / tdd / swarm    : ${workerTarget}`,
-    `  fast / triage / local              : ${fastTarget}`,
+    `  orchestrator / architect / review  : ${orchestrator}`,
+    `  daily / google-worker              : ${daily}`,
+    `  executor / codex-worker            : ${executor}`,
+    `  structured / mid-fast worker       : ${structured}`,
+    `  judge / deep-research (manual)     : ${judge}`,
+    `  fast / triage / local              : ${fast}`,
     `  curated pstack skills (${CURATED_PSTACK_SKILLS.length})         : ${CURATED_PSTACK_SKILLS.join(", ")}`,
   ].join("\n");
 }

@@ -5,16 +5,21 @@ import os from "node:os";
 import path from "node:path";
 
 export type ProfileKind = "personal" | "corporate";
-export type RouterMode = "google" | "hybrid" | "codex" | "local";
+export type RouterMode = "google" | "hybrid" | "codex" | "judge" | "local";
 
 export interface RouterProfileConfig {
   defaultMode?: RouterMode;
   primaryProvider?: string;
+  primaryOrchestratorModel?: string;
   primaryHeavyModel?: string;
-  primaryMediumModel?: string;
+  primaryDailyModel?: string;
   primaryFastModel?: string;
   workerProvider?: string;
   workerModel?: string;
+  workerStructuredModel?: string;
+  workerFastModel?: string;
+  judgeProvider?: string;
+  judgeModel?: string;
   localProvider?: string;
   localModel?: string;
 }
@@ -73,11 +78,15 @@ export function defaultProfileConfig(
     router: {
       defaultMode: profileKind === "corporate" ? "codex" : "google",
       primaryProvider: profileKind === "corporate" ? "openai-codex" : "google-ai-ultra",
-      primaryHeavyModel: "gemini-4-neon",
-      primaryMediumModel: "gemini-4-carbon",
+      primaryOrchestratorModel: "gemini-4-neon",
+      primaryDailyModel: "gemini-4-hydrogen",
       primaryFastModel: "gemini-3.5-flash-lite",
       workerProvider: "openai-codex",
-      workerModel: "gpt-6.3-astra",
+      workerModel: "gpt-6.2-sol",
+      workerStructuredModel: "gpt-6.1-terra",
+      workerFastModel: "gpt-6-luna",
+      judgeProvider: "openai-codex",
+      judgeModel: "gpt-6.3-astra",
       localProvider: "lmstudio",
       localModel: "qwen3.5-9b",
     },

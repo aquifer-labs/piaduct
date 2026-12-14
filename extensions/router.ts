@@ -27,7 +27,8 @@ export interface MinimalModelRegistry {
   getAvailable?(): Array<{ provider: string; id: string }>;
 }
 
-const VALID_MODES: readonly RouterMode[] = ["google", "hybrid", "codex", "local"];
+const VALID_MODES: readonly RouterMode[] = ["google", "hybrid", "codex", "judge", "local"];
+const PERSISTENT_MODES: readonly RouterMode[] = ["google", "hybrid", "codex", "local"];
 
 export function normalizeRouterMode(raw: string | undefined): RouterMode | undefined {
   const v = (raw || "").trim().toLowerCase();
@@ -42,12 +43,18 @@ export function buildCandidates(
 ): CandidateSpec[] {
   const r = config.router || {};
   const googleProvider = r.primaryProvider || "google-ai-ultra";
-  const gHeavy = r.primaryHeavyModel || "gemini-4-neon";
-  const gMedium = r.primaryMediumModel || "gemini-4-carbon";
+  const gNeon = r.primaryOrchestratorModel || r.primaryHeavyModel || "gemini-4-neon";
+  const gHydrogen = r.primaryDailyModel || "gemini-4-hydrogen";
   const gFast = r.primaryFastModel || "gemini-3.5-flash-lite";
+
   const workerProvider = r.workerProvider || "openai-codex";
-  const workerPrimary = r.workerModel || "gpt-6.3-astra";
-  const workerFallback = "gpt-6.2-sol";
+  const wSol = r.workerModel || "gpt-6.2-sol";
+  const wTerra = r.workerStructuredModel || "gpt-6.1-terra";
+  const wLuna = r.workerFastModel || "gpt-6-luna";
+
+  const judgeProvider = r.judgeProvider || workerProvider;
+  const judgeAstra = r.judgeModel || "gpt-6.3-astra";
+
   const localProvider = r.localProvider || "lmstudio";
   const localModel = r.localModel || "qwen3.5-9b";
 
@@ -57,52 +64,97 @@ export function buildCandidates(
     return [{ provider: localProvider, modelId: localModel, thinkingLevel: "off" }];
   }
 
-  if (mode === "codex") {
-    const codexThinking: CandidateSpec["thinkingLevel"] =
-      level === "low" ? "low" : level === "medium" ? "medium" : "high";
+  // Manual-only judge / deep research tier (never auto-selected in other modes).
+  if (mode === "judge") {
+    const judgeThinking: CandidateSpec["thinkingLevel"] = level === "xhigh" ? "xhigh" : "high";
     return [
-      { provider: workerProvider, modelId: workerPrimary, thinkingLevel: codexThinking },
-      { provider: workerProvider, modelId: workerFallback, thinkingLevel: codexThinking },
-      { provider: "openai", modelId: workerPrimary, thinkingLevel: codexThinking },
+      { provider: judgeProvider, modelId: judgeAstra, thinkingLevel: judgeThinking },
+      { provider: googleProvider, modelId: gNeon, thinkingLevel: "high" },
+      { provider: workerProvider, modelId: wSol, thinkingLevel: judgeThinking },
+    ];
+  }
+
+  if (mode === "codex") {
+    if (level === "xhigh") {
+      return [
+        { provider: workerProvider, modelId: wSol, thinkingLevel: "xhigh" },
+        { provider: workerProvider, modelId: wTerra, thinkingLevel: "high" },
+        { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
+      ];
+    }
+    if (level === "high") {
+      return [
+        { provider: workerProvider, modelId: wSol, thinkingLevel: "high" },
+        { provider: workerProvider, modelId: wTerra, thinkingLevel: "high" },
+        { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
+      ];
+    }
+    if (level === "medium") {
+      return [
+        { provider: workerProvider, modelId: wTerra, thinkingLevel: "high" },
+        { provider: workerProvider, modelId: wSol, thinkingLevel: "medium" },
+        { provider: workerProvider, modelId: wLuna, thinkingLevel: "medium" },
+        { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
+      ];
+    }
+    return [
+      { provider: workerProvider, modelId: wLuna, thinkingLevel: "medium" },
+      { provider: workerProvider, modelId: wTerra, thinkingLevel: "low" },
       { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
     ];
   }
 
   if (mode === "hybrid") {
-    if (level === "low") {
+    if (level === "xhigh" || level === "high") {
+      const codexThink: CandidateSpec["thinkingLevel"] = level === "xhigh" ? "xhigh" : "high";
       return [
-        { provider: googleProvider, modelId: gFast, thinkingLevel: "low" },
+        { provider: googleProvider, modelId: gNeon, thinkingLevel: "high" },
+        { provider: workerProvider, modelId: wSol, thinkingLevel: codexThink },
+        { provider: googleProvider, modelId: gHydrogen, thinkingLevel: "high" },
         { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
-        { provider: workerProvider, modelId: workerPrimary, thinkingLevel: "low" },
       ];
     }
     if (level === "medium") {
       return [
-        { provider: workerProvider, modelId: workerPrimary, thinkingLevel: "medium" },
-        { provider: workerProvider, modelId: workerFallback, thinkingLevel: "medium" },
-        { provider: googleProvider, modelId: gHeavy, thinkingLevel: "medium" },
+        { provider: workerProvider, modelId: wSol, thinkingLevel: "high" },
+        { provider: googleProvider, modelId: gHydrogen, thinkingLevel: "high" },
+        { provider: workerProvider, modelId: wTerra, thinkingLevel: "high" },
         { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
       ];
     }
     return [
-      { provider: googleProvider, modelId: gHeavy, thinkingLevel: "high" },
-      { provider: workerProvider, modelId: workerPrimary, thinkingLevel: "high" },
-      { provider: googleProvider, modelId: gMedium, thinkingLevel: "high" },
+      { provider: googleProvider, modelId: gHydrogen, thinkingLevel: "medium" },
+      { provider: workerProvider, modelId: wTerra, thinkingLevel: "medium" },
+      { provider: workerProvider, modelId: wLuna, thinkingLevel: "medium" },
       { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
     ];
   }
 
-  // Default: "google" (Google-first, Codex executor/fallback, local safety net)
-  const googlePrimaryId = level === "low" ? gFast : level === "medium" ? gMedium : gHeavy;
-  const googleThinking: CandidateSpec["thinkingLevel"] =
-    level === "low" ? "low" : level === "medium" ? "medium" : "high";
+  // Default: "google" (Neon High orchestrator/hard tasks, Hydrogen High daily driver, Flash-Lite triage, Codex executor failover)
+  if (level === "low") {
+    return [
+      { provider: googleProvider, modelId: gFast, thinkingLevel: "low" },
+      { provider: googleProvider, modelId: gHydrogen, thinkingLevel: "low" },
+      { provider: workerProvider, modelId: wLuna, thinkingLevel: "medium" },
+      { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
+    ];
+  }
+
+  if (level === "medium") {
+    return [
+      { provider: googleProvider, modelId: gHydrogen, thinkingLevel: "high" },
+      { provider: googleProvider, modelId: gNeon, thinkingLevel: "medium" },
+      { provider: workerProvider, modelId: wSol, thinkingLevel: "high" },
+      { provider: workerProvider, modelId: wTerra, thinkingLevel: "medium" },
+      { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
+    ];
+  }
 
   return [
-    { provider: googleProvider, modelId: googlePrimaryId, thinkingLevel: googleThinking },
-    { provider: googleProvider, modelId: gHeavy, thinkingLevel: googleThinking },
-    { provider: googleProvider, modelId: gMedium, thinkingLevel: "medium" },
-    { provider: workerProvider, modelId: workerPrimary, thinkingLevel: googleThinking },
-    { provider: workerProvider, modelId: workerFallback, thinkingLevel: "medium" },
+    { provider: googleProvider, modelId: gNeon, thinkingLevel: "high" },
+    { provider: googleProvider, modelId: gHydrogen, thinkingLevel: "high" },
+    { provider: workerProvider, modelId: wSol, thinkingLevel: level === "xhigh" ? "xhigh" : "high" },
+    { provider: workerProvider, modelId: wTerra, thinkingLevel: "high" },
     { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
   ];
 }
@@ -125,6 +177,7 @@ export function selectRoute(params: {
   config: PiaductProfileConfig;
 }): RouteCandidateResult {
   const { mode, reason, virtualThinking, previous, failed, registry, config } = params;
+  const judgeModel = config.router?.judgeModel || "gpt-6.3-astra";
 
   // 1. Preserve prompt cache during tool-loop continuations if previous physical model is still permitted.
   if (reason !== "user" && reason !== "retry" && previous?.model?.provider) {
@@ -169,9 +222,12 @@ export function selectRoute(params: {
     return picked;
   }
 
-  // Last resort: pick any authenticated & policy-allowed model in the registry.
+  // Last resort: pick any authenticated & policy-allowed model EXCEPT the manual-only judge model.
   if (typeof registry.getAvailable === "function") {
     for (const m of registry.getAvailable()) {
+      if (mode !== "judge" && m.id === judgeModel) {
+        continue;
+      }
       if (isProviderAllowed(m.provider, config).allowed) {
         return {
           provider: m.provider,
@@ -197,7 +253,7 @@ export function resolvePersistedRouterMode(
     const entry = entries[i];
     if (entry?.type === "custom" && entry?.customType === "piaduct-router-mode") {
       const m = normalizeRouterMode(entry?.data?.mode);
-      if (m) return m;
+      if (m && (PERSISTENT_MODES as readonly string[]).includes(m)) return m;
     }
   }
   return fallback;
@@ -211,7 +267,8 @@ export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileCo
 
   const syncRouterStatus = (ctx?: ExtensionContext) => {
     try {
-      ctx?.ui?.setStatus?.("piaduct-router", `⚡ ${config.profileName}:${activeMode}`);
+      const label = activeMode === "judge" ? "judge(astra)" : activeMode;
+      ctx?.ui?.setStatus?.("piaduct-router", `⚡ ${config.profileName}:${label}`);
     } catch {
       // Ignore UI theme/status errors in headless/early init modes.
     }
@@ -227,7 +284,7 @@ export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileCo
     provider: "piaduct",
     id: "auto",
     name: `Piaduct Auto (${config.profileName})`,
-    thinkingLevels: ["low", "medium", "high"],
+    thinkingLevels: ["low", "medium", "high", "xhigh"],
     route(request, ctx) {
       const picked = selectRoute({
         mode: activeMode,
@@ -246,10 +303,12 @@ export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileCo
   });
 
   pi.registerCommand("router", {
-    description: "Show or switch Piaduct routing mode: google | hybrid | codex | local | status",
+    description: "Show or switch Piaduct routing mode: google | hybrid | codex | judge | local | status",
     getArgumentCompletions(prefix) {
       const p = prefix.trim().toLowerCase();
-      const opts = ["google", "hybrid", "codex", "local", "status"].filter((x) => x.startsWith(p));
+      const opts = ["google", "hybrid", "codex", "judge", "local", "status"].filter((x) =>
+        x.startsWith(p),
+      );
       return opts.length ? opts.map((value) => ({ value, label: value })) : null;
     },
     async handler(args, ctx) {
@@ -264,7 +323,7 @@ export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileCo
       }
       const next = normalizeRouterMode(arg);
       if (!next) {
-        ctx.ui?.notify?.("Usage: /router [google|hybrid|codex|local|status]", "warning");
+        ctx.ui?.notify?.("Usage: /router [google|hybrid|codex|judge|local|status]", "warning");
         return;
       }
       if (next === "google" && !isProviderAllowed(config.router?.primaryProvider || "google-ai-ultra", config).allowed) {
@@ -275,6 +334,15 @@ export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileCo
         return;
       }
       activeMode = next;
+      if (next === "judge") {
+        // Session-only by design: do not persist expensive judge mode across restarts.
+        syncRouterStatus(ctx);
+        ctx.ui?.notify?.(
+          `Manual judge mode active (${config.router?.judgeModel || "gpt-6.3-astra"}, session-only). Run /router google or /router codex when done.`,
+          "warning",
+        );
+        return;
+      }
       pi.appendEntry("piaduct-router-mode", { mode: next });
       syncRouterStatus(ctx);
       ctx.ui?.notify?.(`Piaduct router mode set to "${next}".`, "info");

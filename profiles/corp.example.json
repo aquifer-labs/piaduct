@@ -3,13 +3,19 @@
   "profileKind": "corporate",
   "allowedProviders": [],
   "blockedProviders": [
-    "google-ai-ultra"
+    "google-ai-ultra",
+    "google-vertex",
+    "anthropic-oauth"
   ],
   "router": {
     "defaultMode": "codex",
     "primaryProvider": "openai-codex",
     "workerProvider": "openai-codex",
-    "workerModel": "gpt-6.3-astra",
+    "workerModel": "gpt-6.2-sol",
+    "workerStructuredModel": "gpt-6.1-terra",
+    "workerFastModel": "gpt-6-luna",
+    "judgeProvider": "openai-codex",
+    "judgeModel": "gpt-6.3-astra",
     "localProvider": "lmstudio",
     "localModel": "qwen3.5-9b"
   },

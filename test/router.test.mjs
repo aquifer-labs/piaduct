@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { defaultProfileConfig } from "../lib/profile-config.ts";
-import { selectRoute } from "../extensions/router.ts";
+import { resolvePersistedRouterMode, selectRoute } from "../extensions/router.ts";
 
 function makeRegistry(models, authedProviders) {
   const map = new Map(models.map((m) => [`${m.provider}/${m.id}`, m]));
@@ -22,14 +22,16 @@ function makeRegistry(models, authedProviders) {
 
 const SAMPLE_MODELS = [
   { provider: "google-ai-ultra", id: "gemini-4-neon" },
-  { provider: "google-ai-ultra", id: "gemini-4-carbon" },
+  { provider: "google-ai-ultra", id: "gemini-4-hydrogen" },
   { provider: "google-ai-ultra", id: "gemini-3.5-flash-lite" },
   { provider: "openai-codex", id: "gpt-6.3-astra" },
   { provider: "openai-codex", id: "gpt-6.2-sol" },
+  { provider: "openai-codex", id: "gpt-6.1-terra" },
+  { provider: "openai-codex", id: "gpt-6-luna" },
   { provider: "lmstudio", id: "qwen3.5-9b" },
 ];
 
-test("google mode picks gemini-4-neon on high and gemini-3.5-flash-lite on low", () => {
+test("google mode routes high->neon, medium->hydrogen:high, low->flash-lite (no carbon)", () => {
   const cfg = defaultProfileConfig("personal", "personal");
   const reg = makeRegistry(SAMPLE_MODELS, new Set(["google-ai-ultra", "openai-codex", "lmstudio"]));
 
@@ -44,6 +46,17 @@ test("google mode picks gemini-4-neon on high and gemini-3.5-flash-lite on low",
   assert.equal(high.modelId, "gemini-4-neon");
   assert.equal(high.thinkingLevel, "high");
 
+  const med = selectRoute({
+    mode: "google",
+    reason: "user",
+    virtualThinking: "medium",
+    registry: reg,
+    config: cfg,
+  });
+  assert.equal(med.provider, "google-ai-ultra");
+  assert.equal(med.modelId, "gemini-4-hydrogen");
+  assert.equal(med.thinkingLevel, "high");
+
   const low = selectRoute({
     mode: "google",
     reason: "user",
@@ -56,6 +69,92 @@ test("google mode picks gemini-4-neon on high and gemini-3.5-flash-lite on low",
   assert.equal(low.thinkingLevel, "low");
 });
 
+test("codex mode routes xhigh/high->gpt-6.2-sol, medium->gpt-6.1-terra, low->gpt-6-luna", () => {
+  const cfg = defaultProfileConfig("corp", "corporate");
+  const reg = makeRegistry(SAMPLE_MODELS, new Set(["openai-codex", "lmstudio"]));
+
+  const xhigh = selectRoute({
+    mode: "codex",
+    reason: "user",
+    virtualThinking: "xhigh",
+    registry: reg,
+    config: cfg,
+  });
+  assert.equal(xhigh.modelId, "gpt-6.2-sol");
+  assert.equal(xhigh.thinkingLevel, "xhigh");
+
+  const high = selectRoute({
+    mode: "codex",
+    reason: "user",
+    virtualThinking: "high",
+    registry: reg,
+    config: cfg,
+  });
+  assert.equal(high.modelId, "gpt-6.2-sol");
+  assert.equal(high.thinkingLevel, "high");
+
+  const med = selectRoute({
+    mode: "codex",
+    reason: "user",
+    virtualThinking: "medium",
+    registry: reg,
+    config: cfg,
+  });
+  assert.equal(med.modelId, "gpt-6.1-terra");
+  assert.equal(med.thinkingLevel, "high");
+
+  const low = selectRoute({
+    mode: "codex",
+    reason: "user",
+    virtualThinking: "low",
+    registry: reg,
+    config: cfg,
+  });
+  assert.equal(low.modelId, "gpt-6-luna");
+  assert.equal(low.thinkingLevel, "medium");
+});
+
+test("gpt-6.3-astra is never auto-selected in normal/failover paths and activates only in judge mode", () => {
+  const cfg = defaultProfileConfig("personal", "personal");
+  const onlyAstraAndLocal = makeRegistry(
+    [{ provider: "openai-codex", id: "gpt-6.3-astra" }],
+    new Set(["openai-codex"]),
+  );
+
+  // Even if gpt-6.3-astra is the only authed Codex model, non-judge modes must not silently route to it.
+  assert.throws(() =>
+    selectRoute({
+      mode: "codex",
+      reason: "user",
+      virtualThinking: "high",
+      registry: onlyAstraAndLocal,
+      config: cfg,
+    }),
+  );
+
+  const fullReg = makeRegistry(SAMPLE_MODELS, new Set(["google-ai-ultra", "openai-codex"]));
+  const judge = selectRoute({
+    mode: "judge",
+    reason: "user",
+    virtualThinking: "xhigh",
+    registry: fullReg,
+    config: cfg,
+  });
+  assert.equal(judge.provider, "openai-codex");
+  assert.equal(judge.modelId, "gpt-6.3-astra");
+  assert.equal(judge.thinkingLevel, "xhigh");
+
+  // Judge mode must never persist across session reloads.
+  const restored = resolvePersistedRouterMode(
+    [
+      { type: "custom", customType: "piaduct-router-mode", data: { mode: "hybrid" } },
+      { type: "custom", customType: "piaduct-router-mode", data: { mode: "judge" } },
+    ],
+    "google",
+  );
+  assert.equal(restored, "hybrid");
+});
+
 test("continuation stays sticky on previous model to preserve prompt cache", () => {
   const cfg = defaultProfileConfig("personal", "personal");
   const reg = makeRegistry(SAMPLE_MODELS, new Set(["google-ai-ultra", "openai-codex"]));
@@ -64,16 +163,16 @@ test("continuation stays sticky on previous model to preserve prompt cache", () 
     mode: "google",
     reason: "continuation",
     virtualThinking: "high",
-    previous: { model: { provider: "openai-codex", id: "gpt-6.3-astra" }, thinkingLevel: "medium" },
+    previous: { model: { provider: "openai-codex", id: "gpt-6.2-sol" }, thinkingLevel: "xhigh" },
     registry: reg,
     config: cfg,
   });
   assert.equal(cont.provider, "openai-codex");
-  assert.equal(cont.modelId, "gpt-6.3-astra");
-  assert.equal(cont.thinkingLevel, "medium");
+  assert.equal(cont.modelId, "gpt-6.2-sol");
+  assert.equal(cont.thinkingLevel, "xhigh");
 });
 
-test("retry fails over from google-ai-ultra to openai-codex and then local", () => {
+test("retry fails over from neon to hydrogen and then gpt-6.2-sol; corp blocks google-ai-ultra", () => {
   const cfg = defaultProfileConfig("personal", "personal");
   const reg = makeRegistry(SAMPLE_MODELS, new Set(["google-ai-ultra", "openai-codex", "lmstudio"]));
 
@@ -86,32 +185,17 @@ test("retry fails over from google-ai-ultra to openai-codex and then local", () 
     config: cfg,
   });
   assert.equal(firstFailover.provider, "google-ai-ultra");
-  assert.equal(firstFailover.modelId, "gemini-4-carbon");
+  assert.equal(firstFailover.modelId, "gemini-4-hydrogen");
 
-  const onlyCodexAndLocal = makeRegistry(SAMPLE_MODELS, new Set(["openai-codex", "lmstudio"]));
-  const secondFailover = selectRoute({
-    mode: "google",
-    reason: "retry",
-    virtualThinking: "high",
-    failed: { model: { provider: "openai-codex", id: "gpt-6.3-astra" }, thinkingLevel: "high" },
-    registry: onlyCodexAndLocal,
-    config: cfg,
-  });
-  assert.equal(secondFailover.provider, "openai-codex");
-  assert.equal(secondFailover.modelId, "gpt-6.2-sol");
-});
-
-test("corporate profile strictly blocks google-ai-ultra even if authed", () => {
-  const cfg = defaultProfileConfig("corp", "corporate");
-  const reg = makeRegistry(SAMPLE_MODELS, new Set(["google-ai-ultra", "openai-codex", "lmstudio"]));
-
-  const picked = selectRoute({
+  const corpCfg = defaultProfileConfig("corp", "corporate");
+  const corpPicked = selectRoute({
     mode: "google",
     reason: "user",
     virtualThinking: "high",
     registry: reg,
-    config: cfg,
+    config: corpCfg,
   });
-  assert.notEqual(picked.provider, "google-ai-ultra");
-  assert.equal(picked.provider, "openai-codex");
+  assert.notEqual(corpPicked.provider, "google-ai-ultra");
+  assert.equal(corpPicked.provider, "openai-codex");
+  assert.equal(corpPicked.modelId, "gpt-6.2-sol");
 });
