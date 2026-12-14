@@ -27,12 +27,121 @@ export interface MinimalModelRegistry {
   getAvailable?(): Array<{ provider: string; id: string }>;
 }
 
+export interface TriageDecision {
+  effort?: "low" | "medium" | "high";
+  prefer?: "google" | "codex";
+}
+
 const VALID_MODES: readonly RouterMode[] = ["google", "hybrid", "codex", "judge", "local"];
 const PERSISTENT_MODES: readonly RouterMode[] = ["google", "hybrid", "codex", "local"];
 
 export function normalizeRouterMode(raw: string | undefined): RouterMode | undefined {
   const v = (raw || "").trim().toLowerCase();
   return (VALID_MODES as readonly string[]).includes(v) ? (v as RouterMode) : undefined;
+}
+
+/** Parse a compact JSON or plain-word triage response into an effort/prefer hint. */
+export function parseTriageDecision(raw: string | undefined): TriageDecision | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  const jsonMatch = trimmed.match(/\{[\s\S]*\}/);
+  if (jsonMatch) {
+    try {
+      const parsed = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
+      const effort =
+        parsed.effort === "low" || parsed.effort === "medium" || parsed.effort === "high"
+          ? parsed.effort
+          : undefined;
+      const prefer =
+        parsed.prefer === "google" || parsed.prefer === "codex" ? parsed.prefer : undefined;
+      if (effort || prefer) return { effort, prefer };
+    } catch {
+      // Fall through to plain-word fallback.
+    }
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === "low" || lower === "medium" || lower === "high") {
+    return { effort: lower };
+  }
+  return undefined;
+}
+
+function extractLastUserPrompt(messages: readonly any[] | undefined): string {
+  if (!Array.isArray(messages)) return "";
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m?.role !== "user") continue;
+    if (typeof m.content === "string") return m.content.trim();
+    if (Array.isArray(m.content)) {
+      return m.content
+        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+        .map((b: any) => b.text)
+        .join("\n")
+        .trim();
+    }
+  }
+  return "";
+}
+
+/**
+ * Optional ultra-fast local triage hook (e.g. Gemma 4 MLX on LM Studio).
+ * Strictly fail-open: any network error, timeout, or parse failure returns undefined.
+ */
+export async function runLocalTriage(params: {
+  prompt: string;
+  config: PiaductProfileConfig;
+  fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+}): Promise<TriageDecision | undefined> {
+  const r = params.config.router || {};
+  if (!r.triageEnabled || !params.prompt) return undefined;
+
+  const baseUrl = (r.triageBaseUrl || "http://127.0.0.1:1234/v1").replace(/\/+$/, "");
+  const model = r.triageModel || r.localModel || "qwen3.5-9b";
+  const timeoutMs = Math.min(Math.max(Number(r.triageTimeoutMs || 1200), 200), 5000);
+  const apiKeyEnv = r.triageApiKeyEnv || "LMSTUDIO_API_KEY";
+  const apiKey = process.env[apiKeyEnv]?.trim();
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  const onParentAbort = () => controller.abort();
+  params.signal?.addEventListener("abort", onParentAbort, { once: true });
+
+  try {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+
+    const fetchFn = params.fetchImpl || fetch;
+    const res = await fetchFn(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers,
+      signal: controller.signal,
+      body: JSON.stringify({
+        model,
+        temperature: 0,
+        max_tokens: 32,
+        messages: [
+          {
+            role: "system",
+            content:
+              'Classify coding prompt complexity. Reply ONLY JSON: {"effort":"low"|"medium"|"high","prefer":"google"|"codex"}. ' +
+              "low=simple lookup/typo; medium=focused implementation; high=architecture/debugging/multi-file.",
+          },
+          { role: "user", content: params.prompt.slice(0, 1200) },
+        ],
+      }),
+    });
+    if (!res.ok) return undefined;
+    const payload = (await res.json()) as any;
+    const content = payload?.choices?.[0]?.message?.content;
+    return typeof content === "string" ? parseTriageDecision(content) : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+    params.signal?.removeEventListener("abort", onParentAbort);
+  }
 }
 
 /** Build ordered candidate list for the active mode and requested virtual thinking level. */
@@ -264,10 +373,32 @@ export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileCo
     normalizeRouterMode(config.router?.defaultMode) ||
     (config.profileKind === "corporate" ? "codex" : "google");
   let activeMode: RouterMode = defaultMode;
+  let localModelOverride: string | undefined;
+  let triageOverride: boolean | undefined;
+
+  const effectiveConfig = (): PiaductProfileConfig => {
+    if (!localModelOverride && triageOverride === undefined) return config;
+    return {
+      ...config,
+      router: {
+        ...config.router,
+        ...(localModelOverride ? { localModel: localModelOverride } : {}),
+        ...(triageOverride !== undefined ? { triageEnabled: triageOverride } : {}),
+      },
+    };
+  };
 
   const syncRouterStatus = (ctx?: ExtensionContext) => {
     try {
-      const label = activeMode === "judge" ? "judge(astra)" : activeMode;
+      const cfg = effectiveConfig();
+      const label =
+        activeMode === "judge"
+          ? "judge(astra)"
+          : activeMode === "local"
+            ? `local(${cfg.router?.localModel || "lmstudio"})`
+            : cfg.router?.triageEnabled
+              ? `${activeMode}+triage`
+              : activeMode;
       ctx?.ui?.setStatus?.("piaduct-router", `⚡ ${config.profileName}:${label}`);
     } catch {
       // Ignore UI theme/status errors in headless/early init modes.
@@ -285,15 +416,42 @@ export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileCo
     id: "auto",
     name: `Piaduct Auto (${config.profileName})`,
     thinkingLevels: ["low", "medium", "high", "xhigh"],
-    route(request, ctx) {
+    async route(request, ctx) {
+      const cfg = effectiveConfig();
+      let routeMode = activeMode;
+      let routeThinking = request.thinkingLevel;
+
+      // Optional local triage runs only on fresh user turns outside manual judge/local modes
+      // and never overrides explicit :xhigh.
+      if (
+        cfg.router?.triageEnabled &&
+        request.reason === "user" &&
+        activeMode !== "judge" &&
+        activeMode !== "local" &&
+        routeThinking !== "xhigh"
+      ) {
+        const prompt = extractLastUserPrompt((request as any).messages);
+        const decision = await runLocalTriage({
+          prompt,
+          config: cfg,
+          signal: (request as any).signal,
+        });
+        if (decision?.effort) {
+          routeThinking = decision.effort;
+        }
+        if (activeMode === "hybrid" && decision?.prefer === "codex" && decision.effort !== "high") {
+          routeMode = "codex";
+        }
+      }
+
       const picked = selectRoute({
-        mode: activeMode,
+        mode: routeMode,
         reason: request.reason,
-        virtualThinking: request.thinkingLevel,
+        virtualThinking: routeThinking,
         previous: request.previous as any,
         failed: request.failed as any,
         registry: ctx.modelRegistry as MinimalModelRegistry,
-        config,
+        config: cfg,
       });
       return {
         model: picked.model as any,
@@ -303,49 +461,89 @@ export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileCo
   });
 
   pi.registerCommand("router", {
-    description: "Show or switch Piaduct routing mode: google | hybrid | codex | judge | local | status",
+    description:
+      "Show or switch Piaduct routing mode: google | hybrid | codex | judge | local [model] | triage on|off | status",
     getArgumentCompletions(prefix) {
       const p = prefix.trim().toLowerCase();
-      const opts = ["google", "hybrid", "codex", "judge", "local", "status"].filter((x) =>
+      const opts = ["google", "hybrid", "codex", "judge", "local", "triage on", "triage off", "status"].filter((x) =>
         x.startsWith(p),
       );
       return opts.length ? opts.map((value) => ({ value, label: value })) : null;
     },
     async handler(args, ctx) {
-      const arg = args.trim().toLowerCase();
+      const tokens = args.trim().split(/\s+/).filter(Boolean);
+      const arg = (tokens[0] || "").toLowerCase();
+      const rest = tokens.slice(1).join(" ").trim();
+      const cfg = effectiveConfig();
+
       if (!arg || arg === "status") {
-        const blocked = (config.blockedProviders || []).join(", ") || "none";
+        const blocked = (cfg.blockedProviders || []).join(", ") || "none";
+        const triage = cfg.router?.triageEnabled
+          ? `on (${cfg.router?.triageModel || cfg.router?.localModel || "local"})`
+          : "off";
         ctx.ui?.notify?.(
-          `Piaduct router: profile=${config.profileName} (${config.profileKind}), mode=${activeMode}, blockedProviders=[${blocked}]`,
+          `Piaduct router: profile=${cfg.profileName} (${cfg.profileKind}), mode=${activeMode}, localModel=${cfg.router?.localModel || "qwen3.5-9b"}, triage=${triage}, blockedProviders=[${blocked}]`,
           "info",
         );
         return;
       }
-      const next = normalizeRouterMode(arg);
-      if (!next) {
-        ctx.ui?.notify?.("Usage: /router [google|hybrid|codex|judge|local|status]", "warning");
+
+      if (arg === "triage") {
+        if (rest.toLowerCase() === "on") {
+          triageOverride = true;
+          syncRouterStatus(ctx);
+          ctx.ui?.notify?.(
+            `Local triage enabled (session-only, model=${effectiveConfig().router?.triageModel || effectiveConfig().router?.localModel}).`,
+            "info",
+          );
+          return;
+        }
+        if (rest.toLowerCase() === "off") {
+          triageOverride = false;
+          syncRouterStatus(ctx);
+          ctx.ui?.notify?.("Local triage disabled.", "info");
+          return;
+        }
+        ctx.ui?.notify?.("Usage: /router triage on|off", "warning");
         return;
       }
-      if (next === "google" && !isProviderAllowed(config.router?.primaryProvider || "google-ai-ultra", config).allowed) {
+
+      const next = normalizeRouterMode(arg);
+      if (!next) {
         ctx.ui?.notify?.(
-          `Cannot switch to google mode: primary provider is blocked in profile "${config.profileName}".`,
+          "Usage: /router [google|hybrid|codex|judge|local [model]|triage on|off|status]",
+          "warning",
+        );
+        return;
+      }
+      if (next === "google" && !isProviderAllowed(cfg.router?.primaryProvider || "google-ai-ultra", cfg).allowed) {
+        ctx.ui?.notify?.(
+          `Cannot switch to google mode: primary provider is blocked in profile "${cfg.profileName}".`,
           "error",
         );
         return;
+      }
+      if (next === "local" && rest) {
+        localModelOverride = rest;
       }
       activeMode = next;
       if (next === "judge") {
         // Session-only by design: do not persist expensive judge mode across restarts.
         syncRouterStatus(ctx);
         ctx.ui?.notify?.(
-          `Manual judge mode active (${config.router?.judgeModel || "gpt-6.3-astra"}, session-only). Run /router google or /router codex when done.`,
+          `Manual judge mode active (${cfg.router?.judgeModel || "gpt-6.3-astra"}, session-only). Run /router google or /router codex when done.`,
           "warning",
         );
         return;
       }
       pi.appendEntry("piaduct-router-mode", { mode: next });
       syncRouterStatus(ctx);
-      ctx.ui?.notify?.(`Piaduct router mode set to "${next}".`, "info");
+      ctx.ui?.notify?.(
+        next === "local"
+          ? `Piaduct router mode set to "local" (model=${effectiveConfig().router?.localModel}).`
+          : `Piaduct router mode set to "${next}".`,
+        "info",
+      );
     },
   });
 }

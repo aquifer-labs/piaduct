@@ -24,7 +24,8 @@ export const CURATED_PSTACK_SKILLS: readonly string[] = [
 export function formatRoleMatrix(config: PiaductProfileConfig): string {
   const r = config.router || {};
   const primary = r.primaryProvider || "google-ai-ultra";
-  const primaryAllowed = isProviderAllowed(primary, config).allowed;
+  const primaryAllowed =
+    primary.startsWith("google") && isProviderAllowed(primary, config).allowed;
   const workerProv = r.workerProvider || "openai-codex";
   const workerSol = r.workerModel || "gpt-6.2-sol";
   const workerTerra = r.workerStructuredModel || "gpt-6.1-terra";

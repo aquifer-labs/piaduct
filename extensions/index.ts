@@ -3,6 +3,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { loadProfileConfig } from "../lib/profile-config.ts";
 import { registerPiaductBudgetMeter } from "./budget-meter.ts";
+import { registerPiaductDelegate } from "./delegate.ts";
 import { registerPiaductGuardrails } from "./guardrails.ts";
 import { registerPiaductMemoryLifecycle } from "./memory-lifecycle.ts";
 import { registerPiaductPstackRoles } from "./pstack-roles.ts";
@@ -20,6 +21,7 @@ export default function piaductExtension(pi: ExtensionAPI): void {
   }
 
   registerPiaductRouter(pi, config);
+  registerPiaductDelegate(pi, config);
   registerPiaductGuardrails(pi, config);
   registerPiaductBudgetMeter(pi, config);
   registerPiaductMemoryLifecycle(pi, config);

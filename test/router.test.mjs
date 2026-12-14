@@ -3,7 +3,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { defaultProfileConfig } from "../lib/profile-config.ts";
-import { resolvePersistedRouterMode, selectRoute } from "../extensions/router.ts";
+import {
+  parseTriageDecision,
+  resolvePersistedRouterMode,
+  runLocalTriage,
+  selectRoute,
+} from "../extensions/router.ts";
 
 function makeRegistry(models, authedProviders) {
   const map = new Map(models.map((m) => [`${m.provider}/${m.id}`, m]));
@@ -198,4 +203,44 @@ test("retry fails over from neon to hydrogen and then gpt-6.2-sol; corp blocks g
   assert.notEqual(corpPicked.provider, "google-ai-ultra");
   assert.equal(corpPicked.provider, "openai-codex");
   assert.equal(corpPicked.modelId, "gpt-6.2-sol");
+});
+
+test("local triage parses JSON/word decisions and fails open on error", async () => {
+  assert.deepEqual(parseTriageDecision('{"effort":"low","prefer":"google"}'), {
+    effort: "low",
+    prefer: "google",
+  });
+  assert.deepEqual(parseTriageDecision("medium"), { effort: "medium" });
+  assert.equal(parseTriageDecision("nonsense"), undefined);
+
+  const cfg = {
+    ...defaultProfileConfig("personal", "personal"),
+    router: {
+      ...defaultProfileConfig("personal", "personal").router,
+      triageEnabled: true,
+      triageModel: "gemma-4-e4b-it",
+    },
+  };
+
+  const ok = await runLocalTriage({
+    prompt: "Rename variable foo to bar",
+    config: cfg,
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '{"effort":"low","prefer":"codex"}' } }],
+        }),
+        { status: 200 },
+      ),
+  });
+  assert.deepEqual(ok, { effort: "low", prefer: "codex" });
+
+  const failOpen = await runLocalTriage({
+    prompt: "Debug race condition",
+    config: cfg,
+    fetchImpl: async () => {
+      throw new Error("ECONNREFUSED");
+    },
+  });
+  assert.equal(failOpen, undefined);
 });

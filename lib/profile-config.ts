@@ -22,6 +22,11 @@ export interface RouterProfileConfig {
   judgeModel?: string;
   localProvider?: string;
   localModel?: string;
+  triageEnabled?: boolean;
+  triageBaseUrl?: string;
+  triageApiKeyEnv?: string;
+  triageModel?: string;
+  triageTimeoutMs?: number;
 }
 
 export interface ArtesianProfileConfig {
@@ -89,6 +94,10 @@ export function defaultProfileConfig(
       judgeModel: "gpt-6.3-astra",
       localProvider: "lmstudio",
       localModel: "qwen3.5-9b",
+      triageEnabled: false,
+      triageBaseUrl: "http://127.0.0.1:1234/v1",
+      triageApiKeyEnv: "LMSTUDIO_API_KEY",
+      triageTimeoutMs: 1200,
     },
     protectedPaths: [],
     blockRouteChange: false,
