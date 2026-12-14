@@ -5,7 +5,6 @@ import { loadProfileConfig } from "../lib/profile-config.ts";
 import { registerPiaductBudgetMeter } from "./budget-meter.ts";
 import { registerPiaductDelegate } from "./delegate.ts";
 import { registerPiaductGuardrails } from "./guardrails.ts";
-import { registerPiaductMemoryLifecycle } from "./memory-lifecycle.ts";
 import { registerPiaductPstackRoles } from "./pstack-roles.ts";
 import { registerPiaductRouter } from "./router.ts";
 
@@ -24,6 +23,5 @@ export default function piaductExtension(pi: ExtensionAPI): void {
   registerPiaductDelegate(pi, config);
   registerPiaductGuardrails(pi, config);
   registerPiaductBudgetMeter(pi, config);
-  registerPiaductMemoryLifecycle(pi, config);
   registerPiaductPstackRoles(pi, config);
 }
