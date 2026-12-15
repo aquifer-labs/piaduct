@@ -495,14 +495,16 @@ test("unwrapOpenBotEnvelope + classifyTurnSource isolate OpenBot XML headers, ha
     "codex",
   );
 
-  // 4) Hidden finish-check and thread-title turns -> autonomous_wake -> codex (even if request mentions [Routine:api])
+  // 4) Hidden finish-check, thread-title, memory-review, and stop-note turns -> autonomous_wake -> codex (even if request mentions [Routine:api])
   const finishCheck =
     'OpenBot finish check. You check whether an AI agent finished the user\'s request.\n<request>\n[Routine:api] Run P0.\n</request>';
   const threadTitle =
     'OpenBot thread title. You write a short title for a new chat thread.\n<message>\nПривет\n</message>';
+  const memoryReview =
+    'You keep the long-term memory of the agent in this profile. Read the chat below and decide which memories to add, update or forget.\n<chat>\n[Routine:api] Run P0.\n</chat>';
   const stopNote =
     "OpenBot note, not a message from the user. OpenBot stopped a recent turn of yours because the turn hit the time limit.";
-  for (const hidden of [finishCheck, threadTitle, stopNote]) {
+  for (const hidden of [finishCheck, threadTitle, memoryReview, stopNote]) {
     assert.equal(classifyTurnSource(hidden), "autonomous_wake");
     assert.equal(
       resolveTurnRouteDecision({ activeMode: "google", prompt: hidden, config: cfg }).mode,

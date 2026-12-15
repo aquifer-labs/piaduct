@@ -69,7 +69,8 @@ const OPENBOT_WAKE_PATTERNS: readonly RegExp[] = [
 
 const OPENBOT_LEADING_TAG_RE = /^<openbot_[a-z_]+>[\s\S]*?<\/openbot_[a-z_]+>\s*/i;
 const OPENBOT_BG_WAKE_TAG_RE = /<openbot_(?:background_wake|lost_background_work)>/i;
-const OPENBOT_HIDDEN_UTILITY_RE = /^OpenBot (?:finish check|thread title)\b/i;
+const OPENBOT_HIDDEN_UTILITY_RE =
+  /^(?:OpenBot (?:finish check|thread title)\b|You keep the long-term memory of the agent in this profile\.)/i;
 const OPENBOT_CURRENT_MSG_SEP = "--- current message ---";
 
 const OPENBOT_ROUTINE_START_RE = /^Execute one run of an existing OpenBot routine now\./i;
