@@ -4,9 +4,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { defaultProfileConfig } from "../lib/profile-config.ts";
 import {
+  classifyTurnSource,
   formatAutoModelName,
+  isAutonomousWakePrompt,
   parseTriageDecision,
   resolvePersistedRouterMode,
+  resolveTurnRouteDecision,
+  resolveTurnRouteMode,
   runLocalTriage,
   selectRoute,
 } from "../extensions/router.ts";
@@ -30,6 +34,10 @@ const SAMPLE_MODELS = [
   { provider: "google-ai-ultra", id: "gemini-4-neon" },
   { provider: "google-ai-ultra", id: "gemini-4-hydrogen" },
   { provider: "google-ai-ultra", id: "gemini-3.5-flash-lite" },
+  { provider: "google", id: "gemini-4-neon" },
+  { provider: "google", id: "gemini-4-hydrogen" },
+  { provider: "google", id: "gemini-3.5-flash-lite" },
+  { provider: "antigravity", id: "gemini-4-neon" },
   { provider: "openai-codex", id: "gpt-6.3-astra" },
   { provider: "openai-codex", id: "gpt-6.2-sol" },
   { provider: "openai-codex", id: "gpt-6.1-terra" },
@@ -259,4 +267,189 @@ test("formatAutoModelName disambiguates Paid API vs subscription Ultra+Codex", (
 
   const ultraCfg = defaultProfileConfig("openbot", "personal");
   assert.equal(formatAutoModelName(ultraCfg), "[Auto] Piaduct (Ultra+Codex · openbot)");
+});
+
+test("autonomousWakeMode routes Orca wake envelopes to codex while keeping human turns on google", () => {
+  assert.equal(
+    isAutonomousWakePrompt("──── From: ORCA_SESSION_ID:26dc1d96 (handoff) ────\nSubject: P0 check"),
+    true,
+  );
+  assert.equal(
+    isAutonomousWakePrompt("──── From: ORCA:ITEMS (orca:items) (status) ────\nSubject: Item 120"),
+    true,
+  );
+  assert.equal(
+    isAutonomousWakePrompt("[Orca: 2 messages, oldest first]\n\n──── From: ORCA_SESSION_ID:1234 ────"),
+    true,
+  );
+  assert.equal(isAutonomousWakePrompt("Проверь статус утреннего P0 за вчера"), false);
+
+  const cfg = {
+    ...defaultProfileConfig("work", "personal"),
+    router: {
+      ...defaultProfileConfig("work", "personal").router,
+      autonomousWakeMode: "codex",
+    },
+  };
+  const reg = makeRegistry(SAMPLE_MODELS, new Set(["google-ai-ultra", "openai-codex"]));
+
+  const wakeMode = resolveTurnRouteMode({
+    activeMode: "google",
+    prompt: "──── From: ORCA_SESSION_ID:26dc1d96 (handoff) ────\nSubject: P0",
+    config: cfg,
+  });
+  assert.equal(wakeMode, "codex");
+
+  const wakeRoute = selectRoute({
+    mode: wakeMode,
+    reason: "user",
+    virtualThinking: "high",
+    registry: reg,
+    config: cfg,
+  });
+  assert.equal(wakeRoute.provider, "openai-codex");
+  assert.equal(wakeRoute.modelId, "gpt-6.2-sol");
+
+  const humanMode = resolveTurnRouteMode({
+    activeMode: "google",
+    prompt: "Что с утренним P0?",
+    config: cfg,
+  });
+  assert.equal(humanMode, "google");
+
+  const humanRoute = selectRoute({
+    mode: humanMode,
+    reason: "user",
+    virtualThinking: "medium",
+    registry: reg,
+    config: cfg,
+  });
+  assert.equal(humanRoute.provider, "google-ai-ultra");
+  assert.equal(humanRoute.modelId, "gemini-4-hydrogen");
+
+  // Manual judge mode is never overridden by autonomousWakeMode.
+  assert.equal(
+    resolveTurnRouteMode({
+      activeMode: "judge",
+      prompt: "──── From: ORCA_SESSION_ID:26dc1d96 (handoff) ────",
+      config: cfg,
+    }),
+    "judge",
+  );
+});
+
+test("classifyTurnSource + automationMode cover Orca, OpenBot, [Routine:*], and env markers", () => {
+  assert.equal(
+    classifyTurnSource("──── From: term_42 (note) ────\nCheck finished"),
+    "autonomous_wake",
+  );
+  assert.equal(
+    classifyTurnSource("You are working inside Orca, a multi-agent IDE. You are a dispatched worker."),
+    "autonomous_wake",
+  );
+  assert.equal(
+    classifyTurnSource("Orca restarted. Resume the original unfinished user task cleanly."),
+    "autonomous_wake",
+  );
+  assert.equal(
+    classifyTurnSource("Message from OpenBot teammate Hiro (agent-7c).\nReply with status."),
+    "autonomous_wake",
+  );
+  assert.equal(
+    classifyTurnSource("Your teammate Wasabi (agent-d3) sent you this request through OpenBot:\nCheck ledger"),
+    "autonomous_wake",
+  );
+  assert.equal(
+    classifyTurnSource("Task report from OpenBot: task \"Build\" (taskId t1), ended its turn."),
+    "autonomous_wake",
+  );
+  assert.equal(
+    classifyTurnSource("OpenBot note, not from the user: OpenBot or its provider restarted while you did the routine."),
+    "autonomous_wake",
+  );
+  assert.equal(
+    classifyTurnSource("Continue this OpenBot conversation.\nThe previous provider stopped after starting this task:"),
+    "autonomous_wake",
+  );
+  assert.equal(
+    classifyTurnSource("Execute one run of an existing OpenBot routine now.\nRoutine name: Morning Brief\nRun type: scheduled run\n--- routine task ---\nSummarize inbox."),
+    "automation",
+  );
+  assert.equal(
+    classifyTurnSource("Execute one run of an existing OpenBot routine now.\nRoutine name: Morning Brief\nRun type: manual Test run\n--- routine task ---\nSummarize inbox."),
+    "human",
+  );
+  assert.equal(
+    classifyTurnSource("Execute one run of an existing OpenBot routine now.\nRoutine name: Night Check\nRun type: scheduled run\n--- routine task ---\n[Routine:codex] Run audit."),
+    "automation_codex",
+  );
+  assert.equal(classifyTurnSource("[Routine:api] Run morning check"), "automation_api");
+  assert.equal(classifyTurnSource("[Routine:codex] Run weekly digest"), "automation_codex");
+  assert.equal(classifyTurnSource("Plain prompt", { PIADUCT_AUTOMATION: "1" }), "automation");
+  assert.equal(classifyTurnSource("Plain prompt", { PIADUCT_AUTONOMOUS_WAKE: "1" }), "autonomous_wake");
+});
+
+test("automationMode routes routines to Paid API or Codex and selectRoute enforces fail-closed ToS guard", () => {
+  const base = defaultProfileConfig("work", "personal");
+  const cfg = {
+    ...base,
+    router: {
+      ...base.router,
+      autonomousWakeMode: "codex",
+      automationMode: "api",
+    },
+  };
+  assert.equal(formatAutoModelName(cfg), "[Auto] Piaduct (Ultra+Codex+API · work)");
+
+  const reg = makeRegistry(SAMPLE_MODELS, new Set(["google-ai-ultra", "google", "openai-codex"]));
+
+  // OpenBot scheduled routine -> automationMode ("api") -> Paid AI Studio API (google/gemini-4-hydrogen)
+  const autoDecision = resolveTurnRouteDecision({
+    activeMode: "google",
+    prompt: "Execute one run of an existing OpenBot routine now.\nRoutine name: Brief\nRun type: scheduled run",
+    config: cfg,
+  });
+  assert.equal(autoDecision.turnSource, "automation");
+  assert.equal(autoDecision.mode, "api");
+
+  const apiRoute = selectRoute({
+    mode: autoDecision.mode,
+    reason: "user",
+    turnSource: autoDecision.turnSource,
+    virtualThinking: "medium",
+    registry: reg,
+    config: cfg,
+  });
+  assert.equal(apiRoute.provider, "google");
+  assert.equal(apiRoute.modelId, "gemini-4-hydrogen");
+
+  // Explicit [Routine:codex] overrides automationMode: "api"
+  const codexRoutine = resolveTurnRouteDecision({
+    activeMode: "google",
+    prompt: "[Routine:codex] Check queues",
+    config: cfg,
+  });
+  assert.equal(codexRoutine.mode, "codex");
+
+  // Fail-closed ToS guard: even on continuation with previous=google-ai-ultra, autonomous turn MUST NOT pick consumer OAuth.
+  const onlyConsumerReg = makeRegistry(
+    [
+      { provider: "google-ai-ultra", id: "gemini-4-neon" },
+      { provider: "antigravity", id: "gemini-4-neon" },
+    ],
+    new Set(["google-ai-ultra", "antigravity"]),
+  );
+  assert.throws(
+    () =>
+      selectRoute({
+        mode: "api",
+        reason: "continuation",
+        turnSource: "automation",
+        virtualThinking: "high",
+        previous: { model: { provider: "google-ai-ultra", id: "gemini-4-neon" }, thinkingLevel: "high" },
+        registry: onlyConsumerReg,
+        config: cfg,
+      }),
+    /no authenticated policy-compliant model found/i,
+  );
 });

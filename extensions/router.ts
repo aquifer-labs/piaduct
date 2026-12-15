@@ -32,22 +32,145 @@ export interface TriageDecision {
   prefer?: "google" | "codex";
 }
 
-const VALID_MODES: readonly RouterMode[] = ["google", "hybrid", "codex", "judge", "local"];
-const PERSISTENT_MODES: readonly RouterMode[] = ["google", "hybrid", "codex", "local"];
+export type TurnSource =
+  | "human"
+  | "autonomous_wake"
+  | "automation"
+  | "automation_api"
+  | "automation_codex";
+
+const VALID_MODES: readonly RouterMode[] = ["google", "api", "hybrid", "codex", "judge", "local"];
+const PERSISTENT_MODES: readonly RouterMode[] = ["google", "api", "hybrid", "codex", "local"];
 
 export function normalizeRouterMode(raw: string | undefined): RouterMode | undefined {
   const v = (raw || "").trim().toLowerCase();
   return (VALID_MODES as readonly string[]).includes(v) ? (v as RouterMode) : undefined;
 }
 
+const ORCA_AND_GENERIC_WAKE_PATTERNS: readonly RegExp[] = [
+  /^(?:─{3,}|-{3,})\s*From:\s*\S+/i,
+  /^\[Orca:\s*\d+\s+messages?\b/i,
+  /^You are working inside Orca,\s*a multi-agent IDE\.\s*You are a dispatched worker\./i,
+  /^Orca restarted\.\s*Resume the original unfinished user task\b/i,
+];
+
+const OPENBOT_WAKE_PATTERNS: readonly RegExp[] = [
+  /^Message from OpenBot teammate\b/i,
+  /^Your teammate .+ \(.+\) (?:sent you this (?:request|message)|answered your message|sent another result) through OpenBot\b/i,
+  /^Task report from OpenBot:/i,
+  /^This message comes from your own chat,\s*which started this task with openbot\.start_task\./i,
+  /^This is (?:the result of the request that you sent to an OpenBot channel|a note that you sent to your main chat with openbot\.send_message during your work in an OpenBot channel)/i,
+  /^OpenBot note,\s*not from the (?:user|teammate):\s*OpenBot or its provider restarted\b/i,
+  /^Continue this OpenBot conversation\.\nThe previous provider stopped after starting this task:/i,
+];
+
+const OPENBOT_ROUTINE_START_RE = /^Execute one run of an existing OpenBot routine now\./i;
+const OPENBOT_ROUTINE_MANUAL_TEST_RE = /^Run type:\s*manual Test run\b/im;
+const OPENBOT_ROUTINE_WAIT_RE = /^An event of an existing OpenBot routine continues a wait\b/i;
+const GENERIC_AUTOMATION_PREFIX_RE = /^\[(?:Routine|Automation|Scheduled run|Webhook|Cron)\b/i;
+
+function extractInlineDirectiveWindow(trimmed: string): string {
+  const head = trimmed.slice(0, 800);
+  const taskMarker = "--- routine task ---";
+  const idx = trimmed.indexOf(taskMarker);
+  if (idx !== -1) {
+    const afterTask = trimmed.slice(idx + taskMarker.length, idx + taskMarker.length + 800);
+    return `${head}\n${afterTask}`;
+  }
+  return head;
+}
+
+/** Classify whether a turn originated from a live human, an autonomous inter-bot wake, or an automation/routine. */
+export function classifyTurnSource(
+  prompt: string | undefined,
+  env: Record<string, string | undefined> = process.env,
+): TurnSource {
+  const trimmed = (prompt || "").trimStart();
+  if (trimmed) {
+    const window = extractInlineDirectiveWindow(trimmed);
+    if (/\[(?:Routine|Automation):api\]/i.test(window)) return "automation_api";
+    if (/\[(?:Routine|Automation):codex\]/i.test(window)) return "automation_codex";
+  }
+
+  if (OPENBOT_ROUTINE_START_RE.test(trimmed)) {
+    return OPENBOT_ROUTINE_MANUAL_TEST_RE.test(trimmed.slice(0, 800)) ? "human" : "automation";
+  }
+  if (OPENBOT_ROUTINE_WAIT_RE.test(trimmed)) {
+    return "automation";
+  }
+  if (env.PIADUCT_AUTOMATION === "1" || (trimmed && GENERIC_AUTOMATION_PREFIX_RE.test(trimmed))) {
+    return "automation";
+  }
+  if (
+    env.PIADUCT_AUTONOMOUS_WAKE === "1" ||
+    (trimmed &&
+      (ORCA_AND_GENERIC_WAKE_PATTERNS.some((re) => re.test(trimmed)) ||
+        OPENBOT_WAKE_PATTERNS.some((re) => re.test(trimmed))))
+  ) {
+    return "autonomous_wake";
+  }
+  return "human";
+}
+
+/** Detect autonomous inter-bot / item / worker / routine wake envelopes so they can route to a ToS-safe provider. */
+export function isAutonomousWakePrompt(prompt: string | undefined): boolean {
+  if (!prompt) return false;
+  return classifyTurnSource(prompt, {}) !== "human";
+}
+
+/** Resolve both the effective router mode and classified turn source for the current turn. */
+export function resolveTurnRouteDecision(params: {
+  activeMode: RouterMode;
+  prompt?: string;
+  config: PiaductProfileConfig;
+  env?: Record<string, string | undefined>;
+}): { mode: RouterMode; turnSource: TurnSource } {
+  const turnSource = classifyTurnSource(params.prompt, params.env);
+  const wakeMode = normalizeRouterMode(params.config.router?.autonomousWakeMode);
+  const autoMode = normalizeRouterMode(params.config.router?.automationMode) ?? wakeMode;
+
+  if (turnSource === "automation_api") {
+    return { mode: "api", turnSource };
+  }
+  if (turnSource === "automation_codex") {
+    return { mode: "codex", turnSource };
+  }
+  if (turnSource === "automation") {
+    return { mode: autoMode ?? params.activeMode, turnSource };
+  }
+  if (
+    turnSource === "autonomous_wake" &&
+    wakeMode &&
+    params.activeMode !== "judge" &&
+    params.activeMode !== "local"
+  ) {
+    return { mode: wakeMode, turnSource };
+  }
+  return { mode: params.activeMode, turnSource };
+}
+
+/** Resolve the effective router mode for this turn, honoring `autonomousWakeMode` and `automationMode`. */
+export function resolveTurnRouteMode(params: {
+  activeMode: RouterMode;
+  prompt?: string;
+  config: PiaductProfileConfig;
+  env?: Record<string, string | undefined>;
+}): RouterMode {
+  return resolveTurnRouteDecision(params).mode;
+}
+
 /** Human-readable label for `piaduct/auto` showing whether it targets Paid API or subscriptions. */
 export function formatAutoModelName(config: PiaductProfileConfig): string {
   const primary = config.router?.primaryProvider;
   const worker = config.router?.workerProvider;
+  const autoMode = normalizeRouterMode(config.router?.automationMode);
   if (primary === "google" && worker === "google") {
     return `[Auto] Piaduct (API · ${config.profileName})`;
   }
   if (primary === "google-ai-ultra" && worker === "openai-codex") {
+    if (autoMode === "api") {
+      return `[Auto] Piaduct (Ultra+Codex+API · ${config.profileName})`;
+    }
     return `[Auto] Piaduct (Ultra+Codex · ${config.profileName})`;
   }
   return `[Auto] Piaduct (${config.profileName})`;
@@ -174,6 +297,11 @@ export function buildCandidates(
   const wTerra = r.workerStructuredModel || "gpt-6.1-terra";
   const wLuna = r.workerFastModel || "gpt-6-luna";
 
+  const apiProvider = r.apiProvider || "google";
+  const aHeavy = r.apiHeavyModel || gNeon;
+  const aDaily = r.apiDailyModel || gHydrogen;
+  const aFast = r.apiFastModel || gFast;
+
   const judgeProvider = r.judgeProvider || workerProvider;
   const judgeAstra = r.judgeModel || "gpt-6.3-astra";
 
@@ -184,6 +312,33 @@ export function buildCandidates(
 
   if (mode === "local") {
     return [{ provider: localProvider, modelId: localModel, thinkingLevel: "off" }];
+  }
+
+  if (mode === "api") {
+    if (level === "low") {
+      return [
+        { provider: apiProvider, modelId: aFast, thinkingLevel: "low" },
+        { provider: apiProvider, modelId: aDaily, thinkingLevel: "low" },
+        { provider: workerProvider, modelId: wLuna, thinkingLevel: "medium" },
+        { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
+      ];
+    }
+    if (level === "medium") {
+      return [
+        { provider: apiProvider, modelId: aDaily, thinkingLevel: "high" },
+        { provider: apiProvider, modelId: aHeavy, thinkingLevel: "medium" },
+        { provider: workerProvider, modelId: wSol, thinkingLevel: "high" },
+        { provider: workerProvider, modelId: wTerra, thinkingLevel: "medium" },
+        { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
+      ];
+    }
+    return [
+      { provider: apiProvider, modelId: aHeavy, thinkingLevel: "high" },
+      { provider: apiProvider, modelId: aDaily, thinkingLevel: "high" },
+      { provider: workerProvider, modelId: wSol, thinkingLevel: level === "xhigh" ? "xhigh" : "high" },
+      { provider: workerProvider, modelId: wTerra, thinkingLevel: "high" },
+      { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
+    ];
   }
 
   // Manual-only judge / deep research tier (never auto-selected in other modes).
@@ -292,18 +447,32 @@ function modelHasAuth(registry: MinimalModelRegistry, model: any): boolean {
 export function selectRoute(params: {
   mode: RouterMode;
   reason: string;
+  turnSource?: TurnSource;
   virtualThinking?: string;
   previous?: { model: { provider?: string; id?: string }; thinkingLevel?: string };
   failed?: { model: { provider?: string; id?: string }; thinkingLevel?: string };
   registry: MinimalModelRegistry;
   config: PiaductProfileConfig;
 }): RouteCandidateResult {
-  const { mode, reason, virtualThinking, previous, failed, registry, config } = params;
+  const { mode, reason, turnSource = "human", virtualThinking, previous, failed, registry, config } = params;
   const judgeModel = config.router?.judgeModel || "gpt-6.3-astra";
+
+  // Fail-closed ToS guard: autonomous wakes and scheduled automations must never select or fall back
+  // to consumer OAuth Google tiers even if previous sticky state or retries point there.
+  const consumerOAuth = config.router?.consumerOAuthProviders ?? ["google-ai-ultra", "antigravity"];
+  const effectivePolicy: Pick<PiaductProfileConfig, "allowedProviders" | "blockedProviders"> =
+    turnSource !== "human" && consumerOAuth.length > 0
+      ? {
+          allowedProviders: config.allowedProviders,
+          blockedProviders: Array.from(
+            new Set([...(config.blockedProviders || []), ...consumerOAuth]),
+          ),
+        }
+      : config;
 
   // 1. Preserve prompt cache during tool-loop continuations if previous physical model is still permitted.
   if (reason !== "user" && reason !== "retry" && previous?.model?.provider) {
-    const prevAllowed = isProviderAllowed(previous.model.provider, config);
+    const prevAllowed = isProviderAllowed(previous.model.provider, effectivePolicy);
     if (prevAllowed.allowed && modelHasAuth(registry, previous.model)) {
       return {
         provider: previous.model.provider,
@@ -322,7 +491,7 @@ export function selectRoute(params: {
       if (skipFailed && failedKey && `${c.provider}/${c.modelId}` === failedKey) {
         continue;
       }
-      if (!isProviderAllowed(c.provider, config).allowed) {
+      if (!isProviderAllowed(c.provider, effectivePolicy).allowed) {
         continue;
       }
       const found = registry.find(c.provider, c.modelId);
@@ -350,7 +519,7 @@ export function selectRoute(params: {
       if (mode !== "judge" && m.id === judgeModel) {
         continue;
       }
-      if (isProviderAllowed(m.provider, config).allowed) {
+      if (isProviderAllowed(m.provider, effectivePolicy).allowed) {
         return {
           provider: m.provider,
           modelId: m.id,
@@ -362,7 +531,7 @@ export function selectRoute(params: {
   }
 
   throw new Error(
-    `Piaduct router (${config.profileName}/${mode}): no authenticated policy-compliant model found. Run /login google-ai-ultra or /login openai-codex, or start a local OpenAI-compatible server.`,
+    `Piaduct router (${config.profileName}/${mode}): no authenticated policy-compliant model found for turnSource=${turnSource}. Run /login google-ai-ultra, /login openai-codex, configure GEMINI_API_KEY, or start a local OpenAI-compatible server.`,
   );
 }
 
@@ -431,28 +600,34 @@ export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileCo
     thinkingLevels: ["low", "medium", "high", "xhigh"],
     async route(request, ctx) {
       const cfg = effectiveConfig();
-      let routeMode = activeMode;
+      const lastPrompt = extractLastUserPrompt((request as any).messages);
+      const decision = resolveTurnRouteDecision({ activeMode, prompt: lastPrompt, config: cfg });
+      let routeMode =
+        request.reason === "user" || request.reason === "retry" || decision.turnSource !== "human"
+          ? decision.mode
+          : activeMode;
       let routeThinking = request.thinkingLevel;
 
-      // Optional local triage runs only on fresh user turns outside manual judge/local modes
+      // Optional local triage runs only on fresh human user turns outside manual judge/local/wake modes
       // and never overrides explicit :xhigh.
       if (
         cfg.router?.triageEnabled &&
         request.reason === "user" &&
+        decision.turnSource === "human" &&
+        routeMode === activeMode &&
         activeMode !== "judge" &&
         activeMode !== "local" &&
         routeThinking !== "xhigh"
       ) {
-        const prompt = extractLastUserPrompt((request as any).messages);
-        const decision = await runLocalTriage({
-          prompt,
+        const triage = await runLocalTriage({
+          prompt: lastPrompt,
           config: cfg,
           signal: (request as any).signal,
         });
-        if (decision?.effort) {
-          routeThinking = decision.effort;
+        if (triage?.effort) {
+          routeThinking = triage.effort;
         }
-        if (activeMode === "hybrid" && decision?.prefer === "codex" && decision.effort !== "high") {
+        if (activeMode === "hybrid" && triage?.prefer === "codex" && triage.effort !== "high") {
           routeMode = "codex";
         }
       }
@@ -460,6 +635,7 @@ export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileCo
       const picked = selectRoute({
         mode: routeMode,
         reason: request.reason,
+        turnSource: decision.turnSource,
         virtualThinking: routeThinking,
         previous: request.previous as any,
         failed: request.failed as any,
@@ -475,11 +651,11 @@ export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileCo
 
   pi.registerCommand("router", {
     description:
-      "Show or switch Piaduct routing mode: google | hybrid | codex | judge | local [model] | triage on|off | status",
+      "Show or switch Piaduct routing mode: google | api | hybrid | codex | judge | local [model] | triage on|off | status",
     getArgumentCompletions(prefix) {
       const p = prefix.trim().toLowerCase();
-      const opts = ["google", "hybrid", "codex", "judge", "local", "triage on", "triage off", "status"].filter((x) =>
-        x.startsWith(p),
+      const opts = ["google", "api", "hybrid", "codex", "judge", "local", "triage on", "triage off", "status"].filter(
+        (x) => x.startsWith(p),
       );
       return opts.length ? opts.map((value) => ({ value, label: value })) : null;
     },
@@ -524,7 +700,7 @@ export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileCo
       const next = normalizeRouterMode(arg);
       if (!next) {
         ctx.ui?.notify?.(
-          "Usage: /router [google|hybrid|codex|judge|local [model]|triage on|off|status]",
+          "Usage: /router [google|api|hybrid|codex|judge|local [model]|triage on|off|status]",
           "warning",
         );
         return;
@@ -532,6 +708,13 @@ export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileCo
       if (next === "google" && !isProviderAllowed(cfg.router?.primaryProvider || "google-ai-ultra", cfg).allowed) {
         ctx.ui?.notify?.(
           `Cannot switch to google mode: primary provider is blocked in profile "${cfg.profileName}".`,
+          "error",
+        );
+        return;
+      }
+      if (next === "api" && !isProviderAllowed(cfg.router?.apiProvider || "google", cfg).allowed) {
+        ctx.ui?.notify?.(
+          `Cannot switch to api mode: apiProvider is blocked in profile "${cfg.profileName}".`,
           "error",
         );
         return;

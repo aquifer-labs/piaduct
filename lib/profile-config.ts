@@ -5,15 +5,21 @@ import os from "node:os";
 import path from "node:path";
 
 export type ProfileKind = "personal" | "corporate";
-export type RouterMode = "google" | "hybrid" | "codex" | "judge" | "local";
+export type RouterMode = "google" | "api" | "hybrid" | "codex" | "judge" | "local";
 
 export interface RouterProfileConfig {
   defaultMode?: RouterMode;
+  autonomousWakeMode?: RouterMode;
+  automationMode?: RouterMode;
   primaryProvider?: string;
   primaryOrchestratorModel?: string;
   primaryHeavyModel?: string;
   primaryDailyModel?: string;
   primaryFastModel?: string;
+  apiProvider?: string;
+  apiHeavyModel?: string;
+  apiDailyModel?: string;
+  apiFastModel?: string;
   workerProvider?: string;
   workerModel?: string;
   workerStructuredModel?: string;
@@ -22,6 +28,7 @@ export interface RouterProfileConfig {
   judgeModel?: string;
   localProvider?: string;
   localModel?: string;
+  consumerOAuthProviders?: string[];
   triageEnabled?: boolean;
   triageBaseUrl?: string;
   triageApiKeyEnv?: string;
@@ -86,6 +93,10 @@ export function defaultProfileConfig(
       primaryOrchestratorModel: "gemini-4-neon",
       primaryDailyModel: "gemini-4-hydrogen",
       primaryFastModel: "gemini-3.5-flash-lite",
+      apiProvider: "google",
+      apiHeavyModel: "gemini-4-neon",
+      apiDailyModel: "gemini-4-hydrogen",
+      apiFastModel: "gemini-3.5-flash-lite",
       workerProvider: "openai-codex",
       workerModel: "gpt-6.2-sol",
       workerStructuredModel: "gpt-6.1-terra",
@@ -94,6 +105,7 @@ export function defaultProfileConfig(
       judgeModel: "gpt-6.3-astra",
       localProvider: "lmstudio",
       localModel: "qwen3.5-9b",
+      consumerOAuthProviders: ["google-ai-ultra", "antigravity"],
       triageEnabled: false,
       triageBaseUrl: "http://127.0.0.1:1234/v1",
       triageApiKeyEnv: "LMSTUDIO_API_KEY",
