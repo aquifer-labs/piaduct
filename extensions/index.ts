@@ -5,6 +5,7 @@ import { loadProfileConfig } from "../lib/profile-config.ts";
 import { registerPiaductBudgetMeter } from "./budget-meter.ts";
 import { registerPiaductDelegate } from "./delegate.ts";
 import { registerPiaductGuardrails } from "./guardrails.ts";
+import { registerPiaductOpenBotCompat } from "./openbot-compat.ts";
 import { registerPiaductPstackRoles } from "./pstack-roles.ts";
 import { registerPiaductRouter } from "./router.ts";
 
@@ -22,6 +23,7 @@ export default function piaductExtension(pi: ExtensionAPI): void {
   registerPiaductRouter(pi, config);
   registerPiaductDelegate(pi, config);
   registerPiaductGuardrails(pi, config);
+  registerPiaductOpenBotCompat(pi, config);
   registerPiaductBudgetMeter(pi, config);
   registerPiaductPstackRoles(pi, config);
 }

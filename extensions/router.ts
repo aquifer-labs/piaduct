@@ -40,6 +40,19 @@ export function normalizeRouterMode(raw: string | undefined): RouterMode | undef
   return (VALID_MODES as readonly string[]).includes(v) ? (v as RouterMode) : undefined;
 }
 
+/** Human-readable label for `piaduct/auto` showing whether it targets Paid API or subscriptions. */
+export function formatAutoModelName(config: PiaductProfileConfig): string {
+  const primary = config.router?.primaryProvider;
+  const worker = config.router?.workerProvider;
+  if (primary === "google" && worker === "google") {
+    return `[Auto] Piaduct (API · ${config.profileName})`;
+  }
+  if (primary === "google-ai-ultra" && worker === "openai-codex") {
+    return `[Auto] Piaduct (Ultra+Codex · ${config.profileName})`;
+  }
+  return `[Auto] Piaduct (${config.profileName})`;
+}
+
 /** Parse a compact JSON or plain-word triage response into an effort/prefer hint. */
 export function parseTriageDecision(raw: string | undefined): TriageDecision | undefined {
   if (!raw) return undefined;
@@ -414,7 +427,7 @@ export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileCo
   pi.registerVirtualModel({
     provider: "piaduct",
     id: "auto",
-    name: `Piaduct Auto (${config.profileName})`,
+    name: formatAutoModelName(config),
     thinkingLevels: ["low", "medium", "high", "xhigh"],
     async route(request, ctx) {
       const cfg = effectiveConfig();

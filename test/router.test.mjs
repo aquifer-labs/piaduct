@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { defaultProfileConfig } from "../lib/profile-config.ts";
 import {
+  formatAutoModelName,
   parseTriageDecision,
   resolvePersistedRouterMode,
   runLocalTriage,
@@ -243,4 +244,19 @@ test("local triage parses JSON/word decisions and fails open on error", async ()
     },
   });
   assert.equal(failOpen, undefined);
+});
+
+test("formatAutoModelName disambiguates Paid API vs subscription Ultra+Codex", () => {
+  const apiCfg = {
+    ...defaultProfileConfig("openbot-alwayshappyfox", "personal"),
+    router: {
+      ...defaultProfileConfig("openbot-alwayshappyfox", "personal").router,
+      primaryProvider: "google",
+      workerProvider: "google",
+    },
+  };
+  assert.equal(formatAutoModelName(apiCfg), "[Auto] Piaduct (API · openbot-alwayshappyfox)");
+
+  const ultraCfg = defaultProfileConfig("openbot", "personal");
+  assert.equal(formatAutoModelName(ultraCfg), "[Auto] Piaduct (Ultra+Codex · openbot)");
 });
