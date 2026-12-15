@@ -53,6 +53,7 @@ export interface PiaductProfileConfig {
   blockRouteChange?: boolean;
   denyOverlayFiles?: string[];
   toolResultMaxChars?: number;
+  maxConcurrentDelegates?: number;
   artesian?: ArtesianProfileConfig;
 }
 

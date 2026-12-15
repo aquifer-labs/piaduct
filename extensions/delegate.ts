@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isProviderAllowed, type PiaductProfileConfig } from "../lib/profile-config.ts";
+import type { PiaductTurnContext, TurnSource } from "./router.ts";
 
 export type WorkerRole = "codex" | "google" | "structured" | "fast" | "scout" | "local";
 export type WorkerThinking = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
@@ -32,14 +33,24 @@ export function resolveWorkerTarget(
   role: WorkerRole,
   config: PiaductProfileConfig,
   thinkingOverride?: WorkerThinking,
+  turnSource: TurnSource = "human",
 ): ResolvedWorkerTarget {
   const r = config.router || {};
   const rawPrimary = r.primaryProvider || "google-ai-ultra";
-  const googleProvider = rawPrimary.startsWith("google") ? rawPrimary : "google-ai-ultra";
+  const consumerOAuth = new Set(r.consumerOAuthProviders ?? ["google-ai-ultra", "antigravity"]);
+  const apiProvider = r.apiProvider || "google";
+  const apiAllowed =
+    turnSource === "automation_api" &&
+    !consumerOAuth.has(apiProvider) &&
+    isProviderAllowed(apiProvider, config).allowed;
   const googleAllowed =
-    rawPrimary.startsWith("google") && isProviderAllowed(googleProvider, config).allowed;
-  const gHydrogen = r.primaryDailyModel || "gemini-4-hydrogen";
-  const gFast = r.primaryFastModel || "gemini-3.5-flash-lite";
+    turnSource === "human" &&
+    rawPrimary.startsWith("google") &&
+    isProviderAllowed(rawPrimary, config).allowed;
+  const effectiveGoogleProvider = apiAllowed ? apiProvider : rawPrimary;
+  const gHydrogen = apiAllowed ? r.apiDailyModel || r.primaryDailyModel || "gemini-4-hydrogen" : r.primaryDailyModel || "gemini-4-hydrogen";
+  const gFast = apiAllowed ? r.apiFastModel || r.primaryFastModel || "gemini-3.5-flash-lite" : r.primaryFastModel || "gemini-3.5-flash-lite";
+  const allowGoogleWorker = apiAllowed || googleAllowed;
 
   const workerProvider = r.workerProvider || "openai-codex";
   const wSol = r.workerModel || "gpt-6.2-sol";
@@ -62,10 +73,10 @@ export function resolveWorkerTarget(
       };
       break;
     case "google":
-      target = googleAllowed
+      target = allowGoogleWorker
         ? {
             role,
-            provider: googleProvider,
+            provider: effectiveGoogleProvider,
             modelId: gHydrogen,
             thinkingLevel: thinkingOverride || "high",
             readOnly: false,
@@ -89,10 +100,10 @@ export function resolveWorkerTarget(
       break;
     case "fast":
     case "scout":
-      target = googleAllowed
+      target = allowGoogleWorker
         ? {
             role,
-            provider: googleProvider,
+            provider: effectiveGoogleProvider,
             modelId: gFast,
             thinkingLevel: thinkingOverride || "low",
             readOnly: role === "scout",
@@ -236,9 +247,15 @@ function capOutput(text: string): string {
 export function registerPiaductDelegate(
   pi: ExtensionAPI,
   config: PiaductProfileConfig,
+  turnCtx?: PiaductTurnContext,
 ): void {
   // Never register delegate inside a delegated worker process.
   if (process.env.PIADUCT_SUBAGENT === "1") return;
+  const maxConcurrentDelegates = Math.min(
+    5,
+    Math.max(1, config.maxConcurrentDelegates ?? (Number(process.env.PIADUCT_MAX_CONCURRENT_DELEGATES) || 3)),
+  );
+  let activeDelegates = 0;
 
   pi.registerTool({
     name: "delegate",
@@ -280,16 +297,35 @@ export function registerPiaductDelegate(
       },
     } as any,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      const target = resolveWorkerTarget(params.role as WorkerRole, config, params.thinking as WorkerThinking | undefined);
+      if (activeDelegates >= maxConcurrentDelegates) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `[delegate] Concurrency limit reached (${activeDelegates}/${maxConcurrentDelegates} active delegates). Wait for an active delegate to finish before spawning more.`,
+            },
+          ],
+          details: { activeDelegates, maxConcurrentDelegates },
+          isError: true,
+        };
+      }
+      const turnSource = turnCtx?.turnSource ?? "human";
+      const target = resolveWorkerTarget(
+        params.role as WorkerRole,
+        config,
+        params.thinking as WorkerThinking | undefined,
+        turnSource,
+      );
       const args = buildSubagentArgs({ target, task: params.task });
       const workDir = params.cwd ? path.resolve(ctx.cwd, params.cwd) : ctx.cwd;
       const timeoutMs = Math.min(Math.max(Number(params.timeoutSec || 300), 10), 900) * 1000;
       const piBin = resolvePiBinary();
       const label = `${target.role} (${target.provider}/${target.modelId}:${target.thinkingLevel})`;
 
+      activeDelegates += 1;
       onUpdate?.({
         content: [{ type: "text", text: `Running ${label} in ${workDir}...` }],
-        details: { target, workDir },
+        details: { target, workDir, activeDelegates, maxConcurrentDelegates },
       });
 
       return await new Promise((resolvePromise) => {
@@ -339,6 +375,7 @@ export function registerPiaductDelegate(
         const finish = (exitCode: number | null, errMsg?: string) => {
           if (settled) return;
           settled = true;
+          activeDelegates = Math.max(0, activeDelegates - 1);
           clearTimeout(timer);
           signal?.removeEventListener("abort", onAbort);
 

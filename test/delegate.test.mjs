@@ -95,3 +95,31 @@ test("parseSubagentJsonl extracts final assistant text and aggregates usage", ()
   assert.equal(parsed.usage?.cacheRead, 200);
   assert.ok(Math.abs((parsed.usage?.cost ?? 0) - 0.003) < 1e-9);
 });
+
+test("resolveWorkerTarget blocks consumer OAuth on non-human turns and routes cleanly", () => {
+  const cfg = defaultProfileConfig("personal", "personal");
+
+  for (const src of ["autonomous_wake", "automation_codex"]) {
+    const g = resolveWorkerTarget("google", cfg, undefined, src);
+    assert.equal(g.provider, "openai-codex");
+    assert.equal(g.modelId, "gpt-6.1-terra");
+
+    const f = resolveWorkerTarget("fast", cfg, undefined, src);
+    assert.equal(f.provider, "openai-codex");
+    assert.equal(f.modelId, "gpt-6-luna");
+
+    const s = resolveWorkerTarget("scout", cfg, undefined, src);
+    assert.equal(s.provider, "openai-codex");
+    assert.equal(s.modelId, "gpt-6-luna");
+    assert.equal(s.readOnly, true);
+  }
+
+  const apiG = resolveWorkerTarget("google", cfg, undefined, "automation_api");
+  assert.equal(apiG.provider, "google");
+  assert.equal(apiG.modelId, "gemini-4-hydrogen");
+
+  const apiScout = resolveWorkerTarget("scout", cfg, undefined, "automation_api");
+  assert.equal(apiScout.provider, "google");
+  assert.equal(apiScout.modelId, "gemini-3.5-flash-lite");
+  assert.equal(apiScout.readOnly, true);
+});

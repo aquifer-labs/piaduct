@@ -54,6 +54,56 @@ export function compactToolOutputText(
   };
 }
 
+/** Remove stale `.log` spill files older than maxAgeMs or exceeding maxFiles (oldest first). */
+export function pruneOldSpillFiles(
+  spillDir: string,
+  opts: { maxAgeMs?: number; maxFiles?: number; nowMs?: number } = {},
+): number {
+  const maxAgeMs = opts.maxAgeMs ?? 48 * 3600_000;
+  const maxFiles = opts.maxFiles ?? 200;
+  const nowMs = opts.nowMs ?? Date.now();
+  let names: string[];
+  try {
+    names = fs.readdirSync(spillDir);
+  } catch {
+    return 0;
+  }
+
+  const kept: Array<{ filePath: string; mtimeMs: number }> = [];
+  let deleted = 0;
+
+  for (const name of names) {
+    if (!name.endsWith(".log")) continue;
+    const filePath = path.join(spillDir, name);
+    try {
+      const st = fs.statSync(filePath);
+      if (!st.isFile()) continue;
+      if (nowMs - st.mtimeMs > maxAgeMs) {
+        fs.unlinkSync(filePath);
+        deleted += 1;
+      } else {
+        kept.push({ filePath, mtimeMs: st.mtimeMs });
+      }
+    } catch {
+      // Ignore concurrent deletion or unreadable entries.
+    }
+  }
+
+  if (kept.length > maxFiles) {
+    kept.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const item of kept.slice(0, kept.length - maxFiles)) {
+      try {
+        fs.unlinkSync(item.filePath);
+        deleted += 1;
+      } catch {
+        // Ignore concurrent deletion.
+      }
+    }
+  }
+
+  return deleted;
+}
+
 export function registerPiaductBudgetMeter(pi: ExtensionAPI, config: PiaductProfileConfig): void {
   const maxChars = config.toolResultMaxChars ?? 24_000;
   const spillDir =
@@ -78,6 +128,7 @@ export function registerPiaductBudgetMeter(pi: ExtensionAPI, config: PiaductProf
 
   pi.on("session_start", async (_event, ctx) => {
     state.startedAtMs = Date.now();
+    pruneOldSpillFiles(spillDir);
     syncMeter(ctx);
   });
 

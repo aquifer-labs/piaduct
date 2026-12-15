@@ -585,7 +585,15 @@ export function resolvePersistedRouterMode(
   return fallback;
 }
 
-export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileConfig): void {
+export interface PiaductTurnContext {
+  turnSource: TurnSource;
+}
+
+export function registerPiaductRouter(
+  pi: ExtensionAPI,
+  config: PiaductProfileConfig,
+  turnCtx?: PiaductTurnContext,
+): void {
   const defaultMode: RouterMode =
     normalizeRouterMode(config.router?.defaultMode) ||
     (config.profileKind === "corporate" ? "codex" : "google");
@@ -623,9 +631,16 @@ export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileCo
   };
 
   pi.on("session_start", async (_event, ctx) => {
+    if (turnCtx) turnCtx.turnSource = "human";
     const branch = ctx.sessionManager?.getBranch?.();
     activeMode = resolvePersistedRouterMode(branch, defaultMode);
     syncRouterStatus(ctx);
+  });
+
+  pi.on("before_agent_start", async (event: any) => {
+    if (turnCtx && typeof event?.prompt === "string") {
+      turnCtx.turnSource = classifyTurnSource(event.prompt, effectiveConfig());
+    }
   });
 
   pi.registerVirtualModel({
@@ -637,6 +652,7 @@ export function registerPiaductRouter(pi: ExtensionAPI, config: PiaductProfileCo
       const cfg = effectiveConfig();
       const lastPrompt = extractLastUserPrompt((request as any).messages);
       const decision = resolveTurnRouteDecision({ activeMode, prompt: lastPrompt, config: cfg });
+      if (turnCtx) turnCtx.turnSource = decision.turnSource;
       let routeMode =
         request.reason === "user" || request.reason === "retry" || decision.turnSource !== "human"
           ? decision.mode

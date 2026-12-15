@@ -7,10 +7,11 @@ import { registerPiaductDelegate } from "./delegate.ts";
 import { registerPiaductGuardrails } from "./guardrails.ts";
 import { registerPiaductOpenBotCompat } from "./openbot-compat.ts";
 import { registerPiaductPstackRoles } from "./pstack-roles.ts";
-import { registerPiaductRouter } from "./router.ts";
+import { registerPiaductRouter, type PiaductTurnContext } from "./router.ts";
 
 export default function piaductExtension(pi: ExtensionAPI): void {
   const { config, warnings } = loadProfileConfig();
+  const turnCtx: PiaductTurnContext = { turnSource: "human" };
 
   if (warnings.length > 0) {
     pi.on("session_start", async (_event, ctx) => {
@@ -20,8 +21,8 @@ export default function piaductExtension(pi: ExtensionAPI): void {
     });
   }
 
-  registerPiaductRouter(pi, config);
-  registerPiaductDelegate(pi, config);
+  registerPiaductRouter(pi, config, turnCtx);
+  registerPiaductDelegate(pi, config, turnCtx);
   registerPiaductGuardrails(pi, config);
   registerPiaductOpenBotCompat(pi, config);
   registerPiaductBudgetMeter(pi, config);

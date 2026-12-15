@@ -5,7 +5,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { compactToolOutputText, formatMeterStatus } from "../extensions/budget-meter.ts";
+import {
+  compactToolOutputText,
+  formatMeterStatus,
+  pruneOldSpillFiles,
+} from "../extensions/budget-meter.ts";
 
 test("spills oversized output to private file and preserves head + tail", () => {
   const spillDir = fs.mkdtempSync(path.join(os.tmpdir(), "piaduct-spill-test-"));
@@ -46,4 +50,34 @@ test("formats compact meter status string", () => {
     now,
   );
   assert.equal(line, "t:4 in:1200 out:350 cache:88% $0.042 1m05s");
+});
+
+test("pruneOldSpillFiles removes old logs and trims excess files while keeping newest", () => {
+  const spillDir = fs.mkdtempSync(path.join(os.tmpdir(), "piaduct-prune-test-"));
+  try {
+    const now = 1_700_100_000_000;
+    const oldFile = path.join(spillDir, "old.log");
+    const mid1 = path.join(spillDir, "mid1.log");
+    const mid2 = path.join(spillDir, "mid2.log");
+    const newest = path.join(spillDir, "newest.log");
+    const keepTxt = path.join(spillDir, "notes.txt");
+
+    for (const f of [oldFile, mid1, mid2, newest, keepTxt]) {
+      fs.writeFileSync(f, "data", "utf8");
+    }
+    fs.utimesSync(oldFile, new Date(now - 72 * 3600_000), new Date(now - 72 * 3600_000));
+    fs.utimesSync(mid1, new Date(now - 10_000), new Date(now - 10_000));
+    fs.utimesSync(mid2, new Date(now - 5_000), new Date(now - 5_000));
+    fs.utimesSync(newest, new Date(now - 1_000), new Date(now - 1_000));
+
+    const deleted = pruneOldSpillFiles(spillDir, { maxAgeMs: 48 * 3600_000, maxFiles: 2, nowMs: now });
+    assert.equal(deleted, 2);
+    assert.equal(fs.existsSync(oldFile), false);
+    assert.equal(fs.existsSync(mid1), false);
+    assert.equal(fs.existsSync(mid2), true);
+    assert.equal(fs.existsSync(newest), true);
+    assert.equal(fs.existsSync(keepTxt), true);
+  } finally {
+    fs.rmSync(spillDir, { recursive: true, force: true });
+  }
 });
