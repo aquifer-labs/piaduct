@@ -60,14 +60,43 @@ const OPENBOT_WAKE_PATTERNS: readonly RegExp[] = [
   /^Task report from OpenBot:/i,
   /^This message comes from your own chat,\s*which started this task with openbot\.start_task\./i,
   /^This is (?:the result of the request that you sent to an OpenBot channel|a note that you sent to your main chat with openbot\.send_message during your work in an OpenBot channel)/i,
-  /^OpenBot note,\s*not from the (?:user|teammate):\s*OpenBot or its provider restarted\b/i,
-  /^Continue this OpenBot conversation\.\nThe previous provider stopped after starting this task:/i,
+  /^OpenBot note,\s*not (?:a message )?from the (?:user|teammate)\b/i,
+  /^OpenBot finish check\b/i,
+  /^OpenBot thread title\b/i,
+  /^Continue this OpenBot conversation\.\n/i,
 ];
+
+const OPENBOT_LEADING_TAG_RE = /^<openbot_[a-z_]+>[\s\S]*?<\/openbot_[a-z_]+>\s*/i;
+const OPENBOT_BG_WAKE_TAG_RE = /<openbot_(?:background_wake|lost_background_work)>/i;
+const OPENBOT_HIDDEN_UTILITY_RE = /^OpenBot (?:finish check|thread title)\b/i;
+const OPENBOT_CURRENT_MSG_SEP = "--- current message ---";
 
 const OPENBOT_ROUTINE_START_RE = /^Execute one run of an existing OpenBot routine now\./i;
 const OPENBOT_ROUTINE_MANUAL_TEST_RE = /^Run type:\s*manual Test run\b/im;
 const OPENBOT_ROUTINE_WAIT_RE = /^An event of an existing OpenBot routine continues a wait\b/i;
 const GENERIC_AUTOMATION_PREFIX_RE = /^\[(?:Routine|Automation|Scheduled run|Webhook|Cron)\b/i;
+
+function stripLeadingOpenBotTags(text: string): string {
+  let out = text.trimStart();
+  while (OPENBOT_LEADING_TAG_RE.test(out)) {
+    out = out.replace(OPENBOT_LEADING_TAG_RE, "").trimStart();
+  }
+  return out;
+}
+
+/** Strip OpenBot XML context headers and handoff transcript prefixes before turn classification. */
+export function unwrapOpenBotEnvelope(raw: string): {
+  text: string;
+  hasBackgroundWakeTag: boolean;
+} {
+  const hasBackgroundWakeTag = OPENBOT_BG_WAKE_TAG_RE.test(raw);
+  let text = stripLeadingOpenBotTags(raw);
+  const sepIdx = text.lastIndexOf(OPENBOT_CURRENT_MSG_SEP);
+  if (sepIdx !== -1) {
+    text = stripLeadingOpenBotTags(text.slice(sepIdx + OPENBOT_CURRENT_MSG_SEP.length));
+  }
+  return { text, hasBackgroundWakeTag };
+}
 
 function extractInlineDirectiveWindow(trimmed: string): string {
   const head = trimmed.slice(0, 800);
@@ -85,11 +114,16 @@ export function classifyTurnSource(
   prompt: string | undefined,
   env: Record<string, string | undefined> = process.env,
 ): TurnSource {
-  const trimmed = (prompt || "").trimStart();
+  const rawTrimmed = (prompt || "").trimStart();
+  const { text: trimmed, hasBackgroundWakeTag } = rawTrimmed
+    ? unwrapOpenBotEnvelope(rawTrimmed)
+    : { text: "", hasBackgroundWakeTag: false };
+
   if (trimmed) {
+    if (OPENBOT_HIDDEN_UTILITY_RE.test(trimmed)) return "autonomous_wake";
     const window = extractInlineDirectiveWindow(trimmed);
-    if (/\[(?:Routine|Automation):api\]/i.test(window)) return "automation_api";
-    if (/\[(?:Routine|Automation):codex\]/i.test(window)) return "automation_codex";
+    if (/^\s*\[(?:Routine|Automation):api\]/im.test(window)) return "automation_api";
+    if (/^\s*\[(?:Routine|Automation):codex\]/im.test(window)) return "automation_codex";
   }
 
   if (OPENBOT_ROUTINE_START_RE.test(trimmed)) {
@@ -103,6 +137,7 @@ export function classifyTurnSource(
   }
   if (
     env.PIADUCT_AUTONOMOUS_WAKE === "1" ||
+    hasBackgroundWakeTag ||
     (trimmed &&
       (ORCA_AND_GENERIC_WAKE_PATTERNS.some((re) => re.test(trimmed)) ||
         OPENBOT_WAKE_PATTERNS.some((re) => re.test(trimmed))))

@@ -453,3 +453,68 @@ test("automationMode routes routines to Paid API or Codex and selectRoute enforc
     /no authenticated policy-compliant model found/i,
   );
 });
+
+test("unwrapOpenBotEnvelope + classifyTurnSource isolate OpenBot XML headers, handoffs, and hidden checks", () => {
+  const memPrefix =
+    '<openbot_saved_memories>\n<agent_memories count="0">\n[]\n</agent_memories>\n</openbot_saved_memories>\n\n' +
+    '<openbot_section_teammates>\nYou and these agents share a sidebar section.\n</openbot_section_teammates>\n\n';
+  const cfg = {
+    ...defaultProfileConfig("openbot", "personal"),
+    router: {
+      ...defaultProfileConfig("openbot", "personal").router,
+      autonomousWakeMode: "codex",
+      automationMode: "api",
+    },
+  };
+
+  // 1) Teammate wake preceded by large XML headers -> autonomous_wake -> codex
+  const teammateTurn = `${memPrefix}Message from OpenBot teammate dr eggbot v2 (agent-c0).\nRun ready check.`;
+  assert.equal(classifyTurnSource(teammateTurn), "autonomous_wake");
+  assert.equal(
+    resolveTurnRouteDecision({ activeMode: "google", prompt: teammateTurn, config: cfg }).mode,
+    "codex",
+  );
+
+  // 2) Continue handoff + [Routine:api] after 2KB+ transcript -> automation_api -> api
+  const longTranscript = "x".repeat(2500);
+  const handoffApi =
+    `${memPrefix}Continue this OpenBot conversation.\nPrevious conversation history:\n${longTranscript}\n` +
+    `--- end previous transcript ---\n\n--- current message ---\n[Routine:api] Run P0 check.`;
+  assert.equal(classifyTurnSource(handoffApi), "automation_api");
+  assert.equal(
+    resolveTurnRouteDecision({ activeMode: "google", prompt: handoffApi, config: cfg }).mode,
+    "api",
+  );
+
+  // 3) Routine wrapper preceded by XML headers + [Routine:codex] -> automation_codex -> codex
+  const wrappedRoutineCodex =
+    `${memPrefix}Execute one run of an existing OpenBot routine now.\nRoutine name: Garden\nRun type: scheduled run\n--- routine task ---\n[Routine:codex] Inspect repos.`;
+  assert.equal(classifyTurnSource(wrappedRoutineCodex), "automation_codex");
+  assert.equal(
+    resolveTurnRouteDecision({ activeMode: "google", prompt: wrappedRoutineCodex, config: cfg }).mode,
+    "codex",
+  );
+
+  // 4) Hidden finish-check and thread-title turns -> autonomous_wake -> codex (even if request mentions [Routine:api])
+  const finishCheck =
+    'OpenBot finish check. You check whether an AI agent finished the user\'s request.\n<request>\n[Routine:api] Run P0.\n</request>';
+  const threadTitle =
+    'OpenBot thread title. You write a short title for a new chat thread.\n<message>\nПривет\n</message>';
+  const stopNote =
+    "OpenBot note, not a message from the user. OpenBot stopped a recent turn of yours because the turn hit the time limit.";
+  for (const hidden of [finishCheck, threadTitle, stopNote]) {
+    assert.equal(classifyTurnSource(hidden), "autonomous_wake");
+    assert.equal(
+      resolveTurnRouteDecision({ activeMode: "google", prompt: hidden, config: cfg }).mode,
+      "codex",
+    );
+  }
+
+  // 5) Genuine human prompt wrapped with OpenBot XML blocks stays human -> google
+  const humanWrapped = `${memPrefix}Привет, разбери почему упал расчёт`;
+  assert.equal(classifyTurnSource(humanWrapped), "human");
+  assert.equal(
+    resolveTurnRouteDecision({ activeMode: "google", prompt: humanWrapped, config: cfg }).mode,
+    "google",
+  );
+});
