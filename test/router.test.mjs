@@ -510,7 +510,21 @@ test("unwrapOpenBotEnvelope + classifyTurnSource isolate OpenBot XML headers, ha
     );
   }
 
-  // 5) Genuine human prompt wrapped with OpenBot XML blocks stays human -> google
+  // 5) OpenBot shared channel assignments (initial / new / resumed) -> autonomous_wake -> codex
+  const channelLeads = [
+    `${memPrefix}You have one assignment in a shared OpenBot channel chat. Speak as yourself.`,
+    `${memPrefix}You have a new assignment in the same shared OpenBot channel chat. Earlier channel rules and tools still apply.`,
+    "Your assignment continues in the same shared OpenBot channel chat. Earlier channel rules and tools still apply.",
+  ];
+  for (const ch of channelLeads) {
+    assert.equal(classifyTurnSource(ch), "autonomous_wake");
+    assert.equal(
+      resolveTurnRouteDecision({ activeMode: "google", prompt: ch, config: cfg }).mode,
+      "codex",
+    );
+  }
+
+  // 6) Genuine human prompt wrapped with OpenBot XML blocks stays human -> google
   const humanWrapped = `${memPrefix}Привет, разбери почему упал расчёт`;
   assert.equal(classifyTurnSource(humanWrapped), "human");
   assert.equal(

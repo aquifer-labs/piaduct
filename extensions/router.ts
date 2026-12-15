@@ -60,6 +60,7 @@ const OPENBOT_WAKE_PATTERNS: readonly RegExp[] = [
   /^Task report from OpenBot:/i,
   /^This message comes from your own chat,\s*which started this task with openbot\.start_task\./i,
   /^This is (?:the result of the request that you sent to an OpenBot channel|a note that you sent to your main chat with openbot\.send_message during your work in an OpenBot channel)/i,
+  /^(?:You have (?:one|a new) assignment|Your assignment continues) in (?:a|the same) shared OpenBot channel chat\b/i,
   /^OpenBot note,\s*not (?:a message )?from the (?:user|teammate)\b/i,
   /^OpenBot finish check\b/i,
   /^OpenBot thread title\b/i,
