@@ -8,6 +8,7 @@ import { registerPiaductGuardrails } from "./guardrails.ts";
 import { registerPiaductOpenBotCompat } from "./openbot-compat.ts";
 import { registerPiaductPstackRoles } from "./pstack-roles.ts";
 import { registerPiaductRouter, type PiaductTurnContext } from "./router.ts";
+import { registerPiaductUsageTracker } from "./usage-tracker.ts";
 
 export default function piaductExtension(pi: ExtensionAPI): void {
   const { config, warnings } = loadProfileConfig();
@@ -27,4 +28,5 @@ export default function piaductExtension(pi: ExtensionAPI): void {
   registerPiaductOpenBotCompat(pi, config);
   registerPiaductBudgetMeter(pi, config);
   registerPiaductPstackRoles(pi, config);
+  registerPiaductUsageTracker(pi, config);
 }
