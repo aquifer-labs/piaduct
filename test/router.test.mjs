@@ -13,6 +13,7 @@ import {
   resolveTurnRouteMode,
   runLocalTriage,
   selectRoute,
+  unwrapOrcaEnvelope,
 } from "../extensions/router.ts";
 
 function makeRegistry(models, authedProviders) {
@@ -533,4 +534,94 @@ test("unwrapOpenBotEnvelope + classifyTurnSource isolate OpenBot XML headers, ha
     resolveTurnRouteDecision({ activeMode: "google", prompt: humanWrapped, config: cfg }).mode,
     "google",
   );
+});
+
+test("unwrapOrcaEnvelope + classifyTurnSource isolate Orca 48h chat headers, first-run, tidy-up, look-around, items, and waits", () => {
+  const cfg = {
+    ...defaultProfileConfig("work", "personal"),
+    router: {
+      ...defaultProfileConfig("work", "personal").router,
+      autonomousWakeMode: "codex",
+      automationMode: "api",
+    },
+  };
+  const reg = makeRegistry(SAMPLE_MODELS, new Set(["google-ai-ultra", "google", "openai-codex"]));
+
+  const chatsHeader =
+    '[Orca: your other chats active in the last 48 h, newest first. `"orca" bot chats` lists them.]\n' +
+    '<<<\n' +
+    'chat:1111  "Home"  2h ago  last reply: "' + "a".repeat(1200) + '"\n' +
+    '>>>\n\n';
+
+  const firstRunHeader =
+    "[Orca: you are in your first run until your owner's first message here is handled. These rules are for this turn; once first run ends Orca stops sending them, and they no longer apply.]\n\n" +
+    "## First run\n\n" +
+    "- You are new. When Orca tells you that you were just created, run no commands.\n" +
+    "- Don't ask how to check in or what is off-limits, and don't give a tour.\n";
+
+  // 1) Tidy-up wrapped with 48h chats header -> autonomous_wake -> codex (never google-ai-ultra)
+  const tidyUp = `${chatsHeader}Tidy-up: tidy your memory using your chats since your last tidy-up.`;
+  assert.equal(unwrapOrcaEnvelope(tidyUp).text.startsWith("Tidy-up:"), true);
+  const tidyDecision = resolveTurnRouteDecision({ activeMode: "google", prompt: tidyUp, config: cfg });
+  assert.equal(tidyDecision.turnSource, "autonomous_wake");
+  assert.equal(tidyDecision.mode, "codex");
+  assert.equal(
+    selectRoute({ mode: tidyDecision.mode, reason: "user", turnSource: tidyDecision.turnSource, registry: reg, config: cfg }).provider,
+    "openai-codex",
+  );
+
+  // 2) [Routine:api] pushed past 800 chars by large 48h chats header still classifies as automation_api -> google API
+  const routineApi = `${chatsHeader}[Routine:api] Run morning check.`;
+  const apiDecision = resolveTurnRouteDecision({ activeMode: "google", prompt: routineApi, config: cfg });
+  assert.equal(apiDecision.turnSource, "automation_api");
+  assert.equal(apiDecision.mode, "api");
+
+  // 3) Multiple [Orca: ...] nudges before ORCA:ITEMS status mail -> autonomous_wake -> codex
+  const itemsMail =
+    '[Orca: if you asked your owner a question in this chat that\'s clearly still unanswered, put it on an item as Needs you.]\n\n' +
+    "[Orca: Item 42 is In progress but nothing is running for it: start the work or set Waiting.]\n" +
+    "──── From: ORCA:ITEMS (orca:items) (status) ────\nSubject: Item 42 updated";
+  assert.equal(classifyTurnSource(itemsMail), "autonomous_wake");
+  assert.equal(resolveTurnRouteDecision({ activeMode: "google", prompt: itemsMail, config: cfg }).mode, "codex");
+
+  // 4) Hand-off or side-chat failure wrapped in ## First run header -> autonomous_wake -> codex
+  const firstRunMail = `${firstRunHeader}──── From: ORCA_SESSION_ID:26dc1d96 (status) ────\nSubject: Side chat failed`;
+  assert.equal(classifyTurnSource(firstRunMail), "autonomous_wake");
+  assert.equal(resolveTurnRouteDecision({ activeMode: "google", prompt: firstRunMail, config: cfg }).mode, "codex");
+
+  // 5) Initial bot creation greeting trigger inside first run -> autonomous_wake -> codex
+  const justCreated = `${firstRunHeader}Orca: you were just created. Start your first-run setup.`;
+  assert.equal(classifyTurnSource(justCreated), "autonomous_wake");
+
+  // 6) Standalone Look around run -> autonomous_wake -> codex
+  const lookAround = "Look around: find what is waiting on your owner and suggest next steps.";
+  assert.equal(classifyTurnSource(lookAround), "autonomous_wake");
+
+  // 7) Trailing wait / deadline / scheduled-time markers -> autonomous_wake -> codex
+  for (const waitMsg of [
+    "Check PR #42.\n\n[Orca: nothing you were waiting for came within 7 days (expired 2026-12-16T08:00:00.000Z). This is the wait's only run.]",
+    "Check CI.\n\n[Orca: the deadline 2026-12-16T09:00:00.000Z came before the event you were waiting for. This is the wait's only run.]",
+    "Check status.\n\n[Orca: it is 2026-12-16T10:00:00.000Z, the time you were asked to act at. This is the only run.]",
+  ]) {
+    assert.equal(classifyTurnSource(waitMsg), "autonomous_wake");
+  }
+
+  // 8) Wait marker + [Routine:api] still preserves explicit automation_api override
+  const apiTimed =
+    "[Routine:api] Run check.\n\n[Orca: it is 2026-12-16T10:00:00.000Z, the time you were asked to act at. This is the only run.]";
+  assert.equal(classifyTurnSource(apiTimed), "automation_api");
+
+  // 9) Live human prompt wrapped in 48h chats or first-run headers stays human -> google-ai-ultra
+  for (const humanPrompt of [
+    `${chatsHeader}Проверь статус утреннего отчёта`,
+    `${firstRunHeader}а память работает? проверь что-нибудь`,
+  ]) {
+    assert.equal(classifyTurnSource(humanPrompt), "human");
+    const d = resolveTurnRouteDecision({ activeMode: "google", prompt: humanPrompt, config: cfg });
+    assert.equal(d.mode, "google");
+    assert.equal(
+      selectRoute({ mode: d.mode, reason: "user", turnSource: d.turnSource, virtualThinking: "high", registry: reg, config: cfg }).provider,
+      "google-ai-ultra",
+    );
+  }
 });

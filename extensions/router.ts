@@ -47,11 +47,21 @@ export function normalizeRouterMode(raw: string | undefined): RouterMode | undef
   return (VALID_MODES as readonly string[]).includes(v) ? (v as RouterMode) : undefined;
 }
 
+const ORCA_WAIT_WAKE_RE =
+  /\[Orca:\s*(?:nothing you were waiting for came within \d+ days|the deadline \S+ came before the event you were waiting for|it is \S+,\s*the time you were asked to act at)\b[^\]]*\]/i;
+const ORCA_LEADING_BATCH_WAKE_RE = /^\[Orca:\s*\d+\s+messages?\b[^\]]*\]\s*/i;
+const ORCA_FIRST_RUN_BLOCK_RE =
+  /^\[Orca:\s*you are in your first run\b[^\]]*\]\s*(?:##\s*First run[^\n]*(?:\n+- [^\n]*)+)?\s*/i;
+const ORCA_LEADING_HEADER_RE = /^\[Orca:[^\]]+\]\s*(?:<<<[\s\S]*?>>>\s*)?/i;
+
 const ORCA_AND_GENERIC_WAKE_PATTERNS: readonly RegExp[] = [
   /^(?:─{3,}|-{3,})\s*From:\s*\S+/i,
   /^\[Orca:\s*\d+\s+messages?\b/i,
   /^You are working inside Orca,\s*a multi-agent IDE\.\s*You are a dispatched worker\./i,
   /^Orca restarted\.\s*Resume the original unfinished user task\b/i,
+  /^Tidy-up:\s*tidy your memory\b/i,
+  /^Look around:\s*find what is waiting on your owner\b/i,
+  /^Orca:\s*you were just created\./i,
 ];
 
 const OPENBOT_WAKE_PATTERNS: readonly RegExp[] = [
@@ -100,6 +110,35 @@ export function unwrapOpenBotEnvelope(raw: string): {
   return { text, hasBackgroundWakeTag };
 }
 
+/** Strip Orca leading context/first-run headers and detect wait/timer/batch wake markers. */
+export function unwrapOrcaEnvelope(raw: string): {
+  text: string;
+  hasOrcaWake: boolean;
+  strippedHeader: boolean;
+} {
+  let hasOrcaWake = ORCA_WAIT_WAKE_RE.test(raw);
+  let strippedHeader = false;
+  let out = raw.trimStart();
+
+  while (/^\[Orca:/i.test(out)) {
+    if (ORCA_LEADING_BATCH_WAKE_RE.test(out)) {
+      hasOrcaWake = true;
+      strippedHeader = true;
+      out = out.replace(ORCA_LEADING_BATCH_WAKE_RE, "").trimStart();
+    } else if (ORCA_FIRST_RUN_BLOCK_RE.test(out)) {
+      strippedHeader = true;
+      out = out.replace(ORCA_FIRST_RUN_BLOCK_RE, "").trimStart();
+    } else if (ORCA_LEADING_HEADER_RE.test(out)) {
+      strippedHeader = true;
+      out = out.replace(ORCA_LEADING_HEADER_RE, "").trimStart();
+    } else {
+      break;
+    }
+  }
+
+  return { text: out, hasOrcaWake, strippedHeader };
+}
+
 function extractInlineDirectiveWindow(trimmed: string): string {
   const head = trimmed.slice(0, 800);
   const taskMarker = "--- routine task ---";
@@ -117,9 +156,12 @@ export function classifyTurnSource(
   env: Record<string, string | undefined> = process.env,
 ): TurnSource {
   const rawTrimmed = (prompt || "").trimStart();
-  const { text: trimmed, hasBackgroundWakeTag } = rawTrimmed
+  const { text: afterOpenBot, hasBackgroundWakeTag } = rawTrimmed
     ? unwrapOpenBotEnvelope(rawTrimmed)
     : { text: "", hasBackgroundWakeTag: false };
+  const { text: trimmed, hasOrcaWake, strippedHeader } = afterOpenBot
+    ? unwrapOrcaEnvelope(afterOpenBot)
+    : { text: "", hasOrcaWake: false, strippedHeader: false };
 
   if (trimmed) {
     if (OPENBOT_HIDDEN_UTILITY_RE.test(trimmed)) return "autonomous_wake";
@@ -140,6 +182,8 @@ export function classifyTurnSource(
   if (
     env.PIADUCT_AUTONOMOUS_WAKE === "1" ||
     hasBackgroundWakeTag ||
+    hasOrcaWake ||
+    (strippedHeader && !trimmed) ||
     (trimmed &&
       (ORCA_AND_GENERIC_WAKE_PATTERNS.some((re) => re.test(trimmed)) ||
         OPENBOT_WAKE_PATTERNS.some((re) => re.test(trimmed))))
@@ -641,7 +685,7 @@ export function registerPiaductRouter(
 
   pi.on("before_agent_start", async (event: any) => {
     if (turnCtx && typeof event?.prompt === "string") {
-      turnCtx.turnSource = classifyTurnSource(event.prompt, effectiveConfig());
+      turnCtx.turnSource = classifyTurnSource(event.prompt);
     }
   });
 
