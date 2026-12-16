@@ -53,6 +53,10 @@ const ORCA_LEADING_BATCH_WAKE_RE = /^\[Orca:\s*\d+\s+messages?\b[^\]]*\]\s*/i;
 const ORCA_FIRST_RUN_BLOCK_RE =
   /^\[Orca:\s*you are in your first run\b[^\]]*\]\s*(?:##\s*First run[^\n]*(?:\n+- [^\n]*)+)?\s*/i;
 const ORCA_LEADING_HEADER_RE = /^\[Orca:[^\]]+\]\s*(?:<<<[\s\S]*?>>>\s*)?/i;
+const ORCA_FILE_CHANGE_BLOCK_RE =
+  /^\[Your [^\]]+ changed outside this chat[^\]]*\](?:\n+(?:Added|Removed|Changed|Updated):\n<<<[\s\S]*?>>>|\n+(?:New|Changed|Removed|Updated):[^\n]*)*\s*/i;
+const ORCA_AGENT_MAIL_ENVELOPE_RE =
+  /(?:^|\n)─{4,}\s*From:\s*\S+[^\n]*─{4,}\n[\s\S]*\n\[Agent mail\.\s*Status never wakes:/i;
 
 const ORCA_AND_GENERIC_WAKE_PATTERNS: readonly RegExp[] = [
   /^(?:─{3,}|-{3,})\s*From:\s*\S+/i,
@@ -116,11 +120,11 @@ export function unwrapOrcaEnvelope(raw: string): {
   hasOrcaWake: boolean;
   strippedHeader: boolean;
 } {
-  let hasOrcaWake = ORCA_WAIT_WAKE_RE.test(raw);
+  let hasOrcaWake = ORCA_WAIT_WAKE_RE.test(raw) || ORCA_AGENT_MAIL_ENVELOPE_RE.test(raw);
   let strippedHeader = false;
   let out = raw.trimStart();
 
-  while (/^\[Orca:/i.test(out)) {
+  while (/^\[(?:Orca:|Your [^\]]+ changed outside this chat)/i.test(out)) {
     if (ORCA_LEADING_BATCH_WAKE_RE.test(out)) {
       hasOrcaWake = true;
       strippedHeader = true;
@@ -128,6 +132,9 @@ export function unwrapOrcaEnvelope(raw: string): {
     } else if (ORCA_FIRST_RUN_BLOCK_RE.test(out)) {
       strippedHeader = true;
       out = out.replace(ORCA_FIRST_RUN_BLOCK_RE, "").trimStart();
+    } else if (ORCA_FILE_CHANGE_BLOCK_RE.test(out)) {
+      strippedHeader = true;
+      out = out.replace(ORCA_FILE_CHANGE_BLOCK_RE, "").trimStart();
     } else if (ORCA_LEADING_HEADER_RE.test(out)) {
       strippedHeader = true;
       out = out.replace(ORCA_LEADING_HEADER_RE, "").trimStart();

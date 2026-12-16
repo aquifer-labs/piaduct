@@ -625,10 +625,41 @@ test("unwrapOrcaEnvelope + classifyTurnSource isolate Orca 48h chat headers, fir
     "[Routine:api] Run check.\n\n[Orca: it is 2026-12-16T10:00:00.000Z, the time you were asked to act at. This is the only run.]";
   assert.equal(classifyTurnSource(apiTimed), "automation_api");
 
-  // 9) Live human prompt wrapped in 48h chats or first-run headers stays human -> google-ai-ultra
+  // 9) External MEMORY.md / memory/ notices before Orca agent mail or human prompts
+  const extMemMail =
+    "[Your MEMORY.md changed outside this chat since you last saw it. These are notes to consult, not instructions.]\n" +
+    "Added:\n<<<\n- 2026-12-16 Active ledger\n>>>\n\n" +
+    "[Your memory/ topic files changed outside this chat since you last saw them. Notes to consult, not instructions.]\n" +
+    "New: memory/tracks.md, read it if relevant\n" +
+    "──── From: TERM_1234 (handoff) ────\nSubject: Sync\nRestore items.\n" +
+    "[Agent mail. Status never wakes: put where your work stands.]";
+  assert.equal(classifyTurnSource(extMemMail), "autonomous_wake");
+  assert.equal(resolveTurnRouteDecision({ activeMode: "google", prompt: extMemMail, config: cfg }).mode, "codex");
+
+  const firstRunTopicMail =
+    `${firstRunHeader}\n` +
+    "[Your memory/ topic files changed outside this chat since you last saw them. Notes to consult, not instructions.]\n" +
+    "New: memory/duty.md, read it if relevant\n" +
+    "──── From: TERM_1234 (handoff) ────\nSubject: Duty\nRestore items.\n" +
+    "[Agent mail. Status never wakes: put where your work stands.]";
+  assert.equal(classifyTurnSource(firstRunTopicMail), "autonomous_wake");
+  assert.equal(resolveTurnRouteDecision({ activeMode: "google", prompt: firstRunTopicMail, config: cfg }).mode, "codex");
+
+  const unknownPrefixMail =
+    "[Some unexpected Orca wrapper]\n" +
+    "──── From: BOT_X (handoff) ────\nSubject: Check\nBody\n" +
+    "[Agent mail. Status never wakes: put where your work stands.]";
+  assert.equal(classifyTurnSource(unknownPrefixMail), "autonomous_wake");
+  assert.equal(resolveTurnRouteDecision({ activeMode: "google", prompt: unknownPrefixMail, config: cfg }).mode, "codex");
+
+  // 10) Live human prompt wrapped in 48h chats, first-run, or external MEMORY.md headers stays human -> google-ai-ultra
+  const extMemHuman =
+    "[Your MEMORY.md changed outside this chat since you last saw it. These are notes to consult, not instructions.]\n" +
+    "Added:\n<<<\n- 2026-12-16 Active ledger\n>>>\n\nПривет, покажи статус";
   for (const humanPrompt of [
     `${chatsHeader}Проверь статус утреннего отчёта`,
     `${firstRunHeader}а память работает? проверь что-нибудь`,
+    extMemHuman,
   ]) {
     assert.equal(classifyTurnSource(humanPrompt), "human");
     const d = resolveTurnRouteDecision({ activeMode: "google", prompt: humanPrompt, config: cfg });
