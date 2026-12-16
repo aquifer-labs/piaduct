@@ -71,7 +71,7 @@ const OPENBOT_WAKE_PATTERNS: readonly RegExp[] = [
   /^This message comes from your own chat,\s*which started this task with openbot\.start_task\./i,
   /^This is (?:the result of the request that you sent to an OpenBot channel|a note that you sent to your main chat with openbot\.send_message during your work in an OpenBot channel)/i,
   /^(?:You have (?:one|a new) assignment|Your assignment continues) in (?:a|the same) shared OpenBot channel chat\b/i,
-  /^OpenBot note,\s*not (?:a message )?from the (?:user|teammate)\b/i,
+  /^OpenBot note(?:,\s*not (?:(?:a message )?from the (?:user|teammate)|written by this (?:teammate|member))|\s+with openbot\.message_task)\b/i,
   /^OpenBot finish check\b/i,
   /^OpenBot thread title\b/i,
   /^Continue this OpenBot conversation\.\n/i,
@@ -80,7 +80,7 @@ const OPENBOT_WAKE_PATTERNS: readonly RegExp[] = [
 const OPENBOT_LEADING_TAG_RE = /^<openbot_[a-z_]+>[\s\S]*?<\/openbot_[a-z_]+>\s*/i;
 const OPENBOT_BG_WAKE_TAG_RE = /<openbot_(?:background_wake|lost_background_work)>/i;
 const OPENBOT_HIDDEN_UTILITY_RE =
-  /^(?:OpenBot (?:finish check|thread title)\b|You keep the long-term memory of the agent in this profile\.)/i;
+  /^(?:OpenBot (?:finish check|thread title)\b|You keep the (?:long-term memory|skills) of the agent in this profile\.)/i;
 const OPENBOT_CURRENT_MSG_SEP = "--- current message ---";
 
 const OPENBOT_ROUTINE_START_RE = /^Execute one run of an existing OpenBot routine now\./i;
