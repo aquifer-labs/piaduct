@@ -23,7 +23,7 @@ export default function piaductExtension(pi: ExtensionAPI): void {
 
   registerPiaductRouter(pi, config, turnCtx);
   registerPiaductDelegate(pi, config, turnCtx);
-  registerPiaductGuardrails(pi, config);
+  registerPiaductGuardrails(pi, config, turnCtx);
   registerPiaductOpenBotCompat(pi, config);
   registerPiaductBudgetMeter(pi, config);
   registerPiaductPstackRoles(pi, config);

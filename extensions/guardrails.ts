@@ -10,6 +10,7 @@ import {
   type ExternalPreToolHookConfig,
   type PiaductProfileConfig,
 } from "../lib/profile-config.ts";
+import type { PiaductTurnContext, TurnSource } from "./router.ts";
 
 export interface DenyRule {
   source: string;
@@ -236,6 +237,73 @@ export function normalizeHookToolName(toolName: string): string {
   return toolName;
 }
 
+export interface ExternalHookVerdict {
+  block: boolean;
+  action: "allow" | "deny" | "ask";
+  reason?: string;
+  hookToolName?: string;
+}
+
+function matchesHardDenyPattern(reason: string, patterns: readonly string[] | undefined): boolean {
+  if (!patterns || patterns.length === 0 || !reason) return false;
+  for (const raw of patterns) {
+    const p = raw.trim();
+    if (!p) continue;
+    if (p.startsWith("/") && p.lastIndexOf("/") > 1) {
+      const last = p.lastIndexOf("/");
+      try {
+        const re = new RegExp(p.slice(1, last), p.slice(last + 1) || "i");
+        if (re.test(reason)) return true;
+      } catch {
+        // fallback to case-insensitive substring match below
+      }
+    }
+    if (reason.toLowerCase().includes(p.toLowerCase())) return true;
+  }
+  return false;
+}
+
+/** Return true for unattended automation/routine turns where interactive approval dialogs must fail closed. */
+export function isNonInteractiveTurn(
+  turnSource: TurnSource | undefined,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return (
+    env.PIADUCT_AUTOMATION === "1" ||
+    turnSource === "automation" ||
+    turnSource === "automation_api" ||
+    turnSource === "automation_codex"
+  );
+}
+
+/** Build concise native confirm title and message for Orca/Pi interactive approval dialogs. */
+export function formatApprovalPrompt(params: {
+  toolName: string;
+  hookToolName?: string;
+  input: Record<string, unknown>;
+  reason?: string;
+}): { title: string; message: string } {
+  const displayTool = params.hookToolName || normalizeHookToolName(params.toolName);
+  const title = `Approve ${displayTool}?`;
+  const input = params.input || {};
+  let summary = "";
+  if (typeof input.command === "string" && input.command.trim()) {
+    summary = input.command.trim();
+  } else {
+    try {
+      summary = JSON.stringify(input, null, 2);
+    } catch {
+      summary = String(input);
+    }
+  }
+  if (summary.length > 600) {
+    summary = `${summary.slice(0, 597)}...`;
+  }
+  const baseReason = (params.reason || "Action requires explicit user approval.").trim();
+  const message = summary ? `${baseReason}\n\n${summary}` : baseReason;
+  return { title, message };
+}
+
 /** Execute configured external Claude-Code-compatible PreToolUse hooks (fail-open unless deny/ask returned). */
 export function runExternalPreToolHooks(params: {
   toolName: string;
@@ -243,9 +311,9 @@ export function runExternalPreToolHooks(params: {
   cwd?: string;
   hooks: readonly ExternalPreToolHookConfig[] | undefined;
   env?: Record<string, string | undefined>;
-}): { block: boolean; reason?: string } {
+}): ExternalHookVerdict {
   const hooks = params.hooks || [];
-  if (hooks.length === 0) return { block: false };
+  if (hooks.length === 0) return { block: false, action: "allow" };
 
   const hookToolName = normalizeHookToolName(params.toolName);
   const envMap = params.env || process.env;
@@ -294,18 +362,55 @@ export function runExternalPreToolHooks(params: {
     const hookOut = parsed?.hookSpecificOutput ?? parsed;
     const decision = String(hookOut?.permissionDecision ?? hookOut?.decision ?? "").toLowerCase();
     const reason = String(hookOut?.permissionDecisionReason ?? hookOut?.reason ?? "").trim();
-    if (decision === "deny" || (decision === "ask" && hook.blockOnAsk !== false)) {
+
+    if (decision === "deny") {
       return {
         block: true,
+        action: "deny",
         reason: reason || `Blocked by external PreToolUse hook (${path.basename(cmdPath)}).`,
+        hookToolName,
+      };
+    }
+
+    if (decision === "ask") {
+      const effectiveReason = reason || `Blocked by external PreToolUse hook (${path.basename(cmdPath)}).`;
+      if (matchesHardDenyPattern(effectiveReason, hook.hardDenyPatterns)) {
+        return {
+          block: true,
+          action: "deny",
+          reason: effectiveReason,
+          hookToolName,
+        };
+      }
+      const askMode = hook.askBehavior ?? (hook.blockOnAsk === false ? "allow" : "block");
+      if (askMode === "allow") {
+        continue;
+      }
+      if (askMode === "confirm") {
+        return {
+          block: true,
+          action: "ask",
+          reason: effectiveReason,
+          hookToolName,
+        };
+      }
+      return {
+        block: true,
+        action: "deny",
+        reason: effectiveReason,
+        hookToolName,
       };
     }
   }
 
-  return { block: false };
+  return { block: false, action: "allow" };
 }
 
-export function registerPiaductGuardrails(pi: ExtensionAPI, config: PiaductProfileConfig): void {
+export function registerPiaductGuardrails(
+  pi: ExtensionAPI,
+  config: PiaductProfileConfig,
+  turnCtx?: PiaductTurnContext,
+): void {
   const { rules, warnings } = loadDenyOverlays(config.denyOverlayFiles);
   let warnedOnce = false;
 
@@ -368,8 +473,27 @@ export function registerPiaductGuardrails(pi: ExtensionAPI, config: PiaductProfi
       cwd: process.cwd(),
       hooks: config.preToolHooks,
     });
-    if (hookVerdict.block) {
+    if (hookVerdict.action === "deny") {
       return { block: true, reason: hookVerdict.reason };
+    }
+    if (hookVerdict.action === "ask") {
+      if (
+        isNonInteractiveTurn(turnCtx?.turnSource, process.env) ||
+        !ctx.hasUI ||
+        typeof ctx.ui?.confirm !== "function"
+      ) {
+        return { block: true, reason: hookVerdict.reason };
+      }
+      const { title, message } = formatApprovalPrompt({
+        toolName: event.toolName,
+        hookToolName: hookVerdict.hookToolName,
+        input,
+        reason: hookVerdict.reason,
+      });
+      const approved = await ctx.ui.confirm(title, message);
+      if (approved !== true) {
+        return { block: true, reason: `User declined approval: ${hookVerdict.reason}` };
+      }
     }
   });
 }

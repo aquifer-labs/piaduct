@@ -8,8 +8,11 @@ import test from "node:test";
 import { defaultProfileConfig } from "../lib/profile-config.ts";
 import {
   evaluateToolCall,
+  formatApprovalPrompt,
+  isNonInteractiveTurn,
   loadDenyOverlays,
   normalizeHookToolName,
+  registerPiaductGuardrails,
   runExternalPreToolHooks,
 } from "../extensions/guardrails.ts";
 
@@ -173,6 +176,139 @@ test("runExternalPreToolHooks handles deny/ask/allow decisions and skips non-mat
       hooks: denyHook,
     });
     assert.equal(allowed.block, false);
+    assert.equal(allowed.action, "allow");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("registerPiaductGuardrails wires askBehavior=confirm through ctx.ui.confirm while failing closed on automations and hardDenyPatterns", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "piaduct-confirm-test-"));
+  try {
+    const hookScript = path.join(tmpDir, "hook.mjs");
+    fs.writeFileSync(
+      hookScript,
+      [
+        'import fs from "node:fs";',
+        'const ev = JSON.parse(fs.readFileSync(0, "utf8"));',
+        'const cmd = String(ev.tool_input?.command || "");',
+        'if (cmd.includes("hard-rule")) {',
+        '  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "Rule immutable-prod: blocked" } }));',
+        '} else if (ev.tool_name.startsWith("mcp__") || cmd.includes("needs-confirm")) {',
+        '  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "Rule write-op: requires approval" } }));',
+        "}",
+      ].join("\n"),
+    );
+
+    const confirmHook = [
+      {
+        command: process.execPath,
+        args: [hookScript],
+        askBehavior: "confirm",
+        hardDenyPatterns: ["immutable-prod"],
+      },
+    ];
+
+    const askVerdict = runExternalPreToolHooks({
+      toolName: "mcp__tracker__create_issue",
+      input: { summary: "Create bug" },
+      hooks: confirmHook,
+    });
+    assert.equal(askVerdict.action, "ask");
+    assert.equal(askVerdict.block, true);
+
+    const hardVerdict = runExternalPreToolHooks({
+      toolName: "bash",
+      input: { command: "run hard-rule" },
+      hooks: confirmHook,
+    });
+    assert.equal(hardVerdict.action, "deny");
+    assert.equal(hardVerdict.block, true);
+
+    const prompt = formatApprovalPrompt({
+      toolName: "mcp__tracker__create_issue",
+      hookToolName: askVerdict.hookToolName,
+      input: { summary: "Create bug", project: "DEMO" },
+      reason: askVerdict.reason,
+    });
+    assert.equal(prompt.title, "Approve mcp__tracker__create_issue?");
+    assert.match(prompt.message, /Create bug/);
+
+    assert.equal(isNonInteractiveTurn("automation_api", {}), true);
+    assert.equal(isNonInteractiveTurn("automation_codex", {}), true);
+    assert.equal(isNonInteractiveTurn("human", {}), false);
+    assert.equal(isNonInteractiveTurn("autonomous_wake", {}), false);
+
+    const handlers = new Map();
+    const fakePi = {
+      on(ev, fn) {
+        handlers.set(ev, fn);
+      },
+    };
+    const turnCtx = { turnSource: "human" };
+    const cfg = {
+      ...defaultProfileConfig("test", "personal"),
+      preToolHooks: confirmHook,
+    };
+    registerPiaductGuardrails(fakePi, cfg, turnCtx);
+    const onToolCall = handlers.get("tool_call");
+    assert.equal(typeof onToolCall, "function");
+
+    // 1) Interactive human turn + confirm returns true -> allowed (undefined)
+    let confirmCalls = 0;
+    const okHuman = await onToolCall(
+      { toolName: "mcp__tracker__create_issue", input: { summary: "Create bug" } },
+      { hasUI: true, model: { provider: "piaduct" }, ui: { confirm: async () => (++confirmCalls, true) } },
+    );
+    assert.equal(okHuman, undefined);
+    assert.equal(confirmCalls, 1);
+
+    // 2) Autonomous wake (Orca interactive item chat / agent-mail) + confirm returns true -> allowed
+    turnCtx.turnSource = "autonomous_wake";
+    const okWake = await onToolCall(
+      { toolName: "mcp__tracker__create_issue", input: { summary: "Create bug" } },
+      { hasUI: true, model: { provider: "piaduct" }, ui: { confirm: async () => (++confirmCalls, true) } },
+    );
+    assert.equal(okWake, undefined);
+    assert.equal(confirmCalls, 2);
+
+    // 3) User declines -> blocked with declined message
+    turnCtx.turnSource = "human";
+    const declined = await onToolCall(
+      { toolName: "mcp__tracker__create_issue", input: { summary: "Create bug" } },
+      { hasUI: true, model: { provider: "piaduct" }, ui: { confirm: async () => (++confirmCalls, false) } },
+    );
+    assert.equal(declined.block, true);
+    assert.match(declined.reason, /declined/i);
+    assert.equal(confirmCalls, 3);
+
+    // 4) Automation turn -> fail-closed without calling confirm
+    for (const src of ["automation_api", "automation_codex"]) {
+      turnCtx.turnSource = src;
+      const autoRes = await onToolCall(
+        { toolName: "mcp__tracker__create_issue", input: { summary: "Create bug" } },
+        { hasUI: true, model: { provider: "piaduct" }, ui: { confirm: async () => (++confirmCalls, true) } },
+      );
+      assert.equal(autoRes.block, true);
+      assert.equal(confirmCalls, 3);
+    }
+
+    // 5) Headless (!hasUI) -> fail-closed without calling confirm
+    turnCtx.turnSource = "human";
+    const headlessRes = await onToolCall(
+      { toolName: "bash", input: { command: "echo needs-confirm" } },
+      { hasUI: false, model: { provider: "piaduct" }, ui: { confirm: async () => (++confirmCalls, true) } },
+    );
+    assert.equal(headlessRes.block, true);
+    assert.equal(confirmCalls, 3);
+
+    // 6) hardDenyPatterns match -> blocked even with human + hasUI, confirm never called
+    const hardRes = await onToolCall(
+      { toolName: "bash", input: { command: "run hard-rule" } },
+      { hasUI: true, model: { provider: "piaduct" }, ui: { confirm: async () => (++confirmCalls, true) } },
+    );
+    assert.equal(hardRes.block, true);
+    assert.equal(confirmCalls, 3);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

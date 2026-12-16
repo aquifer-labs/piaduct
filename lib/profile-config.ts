@@ -49,6 +49,8 @@ export interface ExternalPreToolHookConfig {
   matcher?: string;
   timeoutMs?: number;
   blockOnAsk?: boolean;
+  askBehavior?: "block" | "confirm" | "allow";
+  hardDenyPatterns?: string[];
 }
 
 export interface PiaductProfileConfig {
