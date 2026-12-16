@@ -426,26 +426,38 @@ export function buildCandidates(
 
   if (mode === "codex") {
     if (level === "xhigh") {
-      return [
+      const list: CandidateSpec[] = [
         { provider: workerProvider, modelId: wSol, thinkingLevel: "xhigh" },
-        { provider: workerProvider, modelId: wTerra, thinkingLevel: "high" },
-        { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
       ];
+      if (wTerra !== wSol) {
+        list.push({ provider: workerProvider, modelId: wTerra, thinkingLevel: "high" });
+      }
+      list.push({ provider: localProvider, modelId: localModel, thinkingLevel: "off" });
+      return list;
     }
     if (level === "high") {
-      return [
+      const list: CandidateSpec[] = [
         { provider: workerProvider, modelId: wSol, thinkingLevel: "high" },
-        { provider: workerProvider, modelId: wTerra, thinkingLevel: "high" },
-        { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
       ];
+      if (wTerra !== wSol) {
+        list.push({ provider: workerProvider, modelId: wTerra, thinkingLevel: "high" });
+      }
+      list.push({ provider: localProvider, modelId: localModel, thinkingLevel: "off" });
+      return list;
     }
     if (level === "medium") {
-      return [
-        { provider: workerProvider, modelId: wTerra, thinkingLevel: "high" },
-        { provider: workerProvider, modelId: wSol, thinkingLevel: "medium" },
+      const wStructuredThink = r.workerStructuredThinking || "high";
+      const list: CandidateSpec[] = [
+        { provider: workerProvider, modelId: wTerra, thinkingLevel: wStructuredThink },
+      ];
+      if (wSol !== wTerra) {
+        list.push({ provider: workerProvider, modelId: wSol, thinkingLevel: "medium" });
+      }
+      list.push(
         { provider: workerProvider, modelId: wLuna, thinkingLevel: "medium" },
         { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
-      ];
+      );
+      return list;
     }
     return [
       { provider: workerProvider, modelId: wLuna, thinkingLevel: "medium" },

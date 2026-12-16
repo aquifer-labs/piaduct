@@ -31,6 +31,7 @@ export interface RouterProfileConfig {
   workerProvider?: string;
   workerModel?: string;
   workerStructuredModel?: string;
+  workerStructuredThinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   workerFastModel?: string;
   judgeProvider?: string;
   judgeModel?: string;
