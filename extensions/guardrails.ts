@@ -23,6 +23,39 @@ const DESTRUCTIVE_CMD_RE =
 
 const ROUTE_CHANGE_RE = /(?:^|[;&|\n`]\s*)(?:sudo\s+)?(?:\/sbin\/)?route\s+change\b/i;
 
+const BASH_WRITE_OP_RE =
+  /(?:>>?|\b(?:tee|cp|mv|rm|truncate|install|touch)\b|\bsed\s+-i|\bperl\s+-[^\s]*[pi]|\b(?:python3?|node)\b[^\n;]*(?:\bwrite|\bopen\s*\(|\bunlink|\brename|\brm))/i;
+
+const LOCAL_MEMORY_TOKEN_RE = /(?:^|[\s"'=<>|])([^\s"'`<>|;]*(?:MEMORY\.md|memory\/[^\s"'`<>|;]+\.md))/gi;
+
+const LOCAL_MEMORY_BLOCK_REASON =
+  "Blocked by Piaduct guardrail: writing to local MEMORY.md or memory/*.md is disabled because Artesian is the single memory store. Persist durable facts via Artesian (memory.store) instead.";
+
+function isAllowListedMemoryTarget(normPath: string, allowList: readonly string[]): boolean {
+  const base = path.posix.basename(normPath);
+  for (const raw of allowList) {
+    const allowed = String(raw || "").replace(/\\/g, "/").trim().replace(/^\.\//, "");
+    if (!allowed) continue;
+    if (allowed.includes("/")) {
+      if (normPath === allowed || normPath.endsWith(`/${allowed}`)) return true;
+    } else if (base === allowed) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** True when targetPath points to a local markdown memory file excluded by blockLocalMemoryWrites. */
+export function isLocalMemoryTarget(targetPath: string, allowList: readonly string[] = []): boolean {
+  const norm = targetPath.replace(/\\/g, "/").trim().replace(/^\.\//, "");
+  if (!norm) return false;
+  if (isAllowListedMemoryTarget(norm, allowList)) return false;
+  const base = path.posix.basename(norm);
+  if (/^memory\.md$/i.test(base)) return true;
+  if (/(?:^|\/)memory\/.+\.md$/i.test(norm)) return true;
+  return false;
+}
+
 function escapeRegex(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -164,7 +197,7 @@ export function evaluateToolCall(params: {
   activeProvider?: string;
   config: PiaductProfileConfig;
   denyRules: readonly DenyRule[];
-}): { block: boolean; reason?: string } {
+}): { block: boolean; reason?: string; terminate?: boolean } {
   const { toolName, input, activeProvider, config, denyRules } = params;
 
   if (activeProvider) {
@@ -200,6 +233,16 @@ export function evaluateToolCall(params: {
       }
     }
 
+    if (config.blockLocalMemoryWrites && BASH_WRITE_OP_RE.test(cmd)) {
+      const re = new RegExp(LOCAL_MEMORY_TOKEN_RE.source, "gi");
+      let match: RegExpExecArray | null;
+      while ((match = re.exec(cmd)) !== null) {
+        if (isLocalMemoryTarget(match[1], config.allowLocalMemoryFiles)) {
+          return { block: true, reason: LOCAL_MEMORY_BLOCK_REASON, terminate: false };
+        }
+      }
+    }
+
     for (const rule of denyRules) {
       if (rule.pattern.test(cmd)) {
         return { block: true, reason: rule.reason };
@@ -208,8 +251,16 @@ export function evaluateToolCall(params: {
   }
 
   if (toolName === "write" || toolName === "edit") {
-    const target = typeof input.path === "string" ? input.path : "";
+    const target =
+      typeof input.path === "string"
+        ? input.path
+        : typeof input.file_path === "string"
+          ? input.file_path
+          : "";
     if (target) {
+      if (config.blockLocalMemoryWrites && isLocalMemoryTarget(target, config.allowLocalMemoryFiles)) {
+        return { block: true, reason: LOCAL_MEMORY_BLOCK_REASON, terminate: false };
+      }
       const resolvedTarget = normalizePathPrefix(target);
       for (const raw of config.protectedPaths || []) {
         const prefix = normalizePathPrefix(raw);
@@ -242,10 +293,20 @@ export interface ExternalHookVerdict {
   action: "allow" | "deny" | "ask";
   reason?: string;
   hookToolName?: string;
+  askMode?: "confirm" | "select";
+  onceOnly?: boolean;
+  ruleKey?: string;
 }
 
-function matchesHardDenyPattern(reason: string, patterns: readonly string[] | undefined): boolean {
-  if (!patterns || patterns.length === 0 || !reason) return false;
+/** Extract stable guard rule key from PreToolUse hook reason (e.g. `Rule jira-write:` or `Правило jira-write:`). */
+export function extractGuardRuleKey(reason: string, fallbackTool: string): string {
+  const m = /(?:^|[\s.;])(?:Rule|Правило)\s+([A-Za-z0-9_.-]+)\s*:/i.exec(reason);
+  if (m && m[1]) return m[1];
+  return normalizeHookToolName(fallbackTool);
+}
+
+function matchesPatternList(text: string, patterns: readonly string[] | undefined): boolean {
+  if (!patterns || patterns.length === 0 || !text) return false;
   for (const raw of patterns) {
     const p = raw.trim();
     if (!p) continue;
@@ -253,12 +314,12 @@ function matchesHardDenyPattern(reason: string, patterns: readonly string[] | un
       const last = p.lastIndexOf("/");
       try {
         const re = new RegExp(p.slice(1, last), p.slice(last + 1) || "i");
-        if (re.test(reason)) return true;
+        if (re.test(text)) return true;
       } catch {
         // fallback to case-insensitive substring match below
       }
     }
-    if (reason.toLowerCase().includes(p.toLowerCase())) return true;
+    if (text.toLowerCase().includes(p.toLowerCase())) return true;
   }
   return false;
 }
@@ -374,7 +435,7 @@ export function runExternalPreToolHooks(params: {
 
     if (decision === "ask") {
       const effectiveReason = reason || `Blocked by external PreToolUse hook (${path.basename(cmdPath)}).`;
-      if (matchesHardDenyPattern(effectiveReason, hook.hardDenyPatterns)) {
+      if (matchesPatternList(effectiveReason, hook.hardDenyPatterns)) {
         return {
           block: true,
           action: "deny",
@@ -386,12 +447,19 @@ export function runExternalPreToolHooks(params: {
       if (askMode === "allow") {
         continue;
       }
-      if (askMode === "confirm") {
+      if (askMode === "confirm" || askMode === "select") {
+        const ruleKey = extractGuardRuleKey(effectiveReason, hookToolName);
+        const onceOnly =
+          matchesPatternList(effectiveReason, hook.onceOnlyPatterns) ||
+          matchesPatternList(ruleKey, hook.onceOnlyPatterns);
         return {
           block: true,
           action: "ask",
           reason: effectiveReason,
           hookToolName,
+          askMode,
+          onceOnly,
+          ruleKey,
         };
       }
       return {
@@ -413,6 +481,8 @@ export function registerPiaductGuardrails(
 ): void {
   const { rules, warnings } = loadDenyOverlays(config.denyOverlayFiles);
   let warnedOnce = false;
+  // Reset every run so "Allow <rule> for this run" never leaks across user runs or into automations.
+  const runAllowedRules = new Set<string>();
 
   const checkActiveProvider = (ctx: ExtensionContext) => {
     const provider = ctx.model?.provider;
@@ -438,6 +508,7 @@ export function registerPiaductGuardrails(
   };
 
   pi.on("session_start", async (_event, ctx) => {
+    runAllowedRules.clear();
     if (!warnedOnce && warnings.length > 0) {
       warnedOnce = true;
       for (const w of warnings) {
@@ -445,6 +516,14 @@ export function registerPiaductGuardrails(
       }
     }
     checkActiveProvider(ctx);
+  });
+
+  pi.on("agent_start", async () => {
+    runAllowedRules.clear();
+  });
+
+  pi.on("agent_end" as any, async () => {
+    runAllowedRules.clear();
   });
 
   pi.on("model_select", async (_event, ctx) => {
@@ -465,7 +544,9 @@ export function registerPiaductGuardrails(
       denyRules: rules,
     });
     if (verdict.block) {
-      return { block: true, reason: verdict.reason, terminate: true };
+      return verdict.terminate === false
+        ? { block: true, reason: verdict.reason }
+        : { block: true, reason: verdict.reason, terminate: true };
     }
     const hookVerdict = runExternalPreToolHooks({
       toolName: event.toolName,
@@ -477,11 +558,39 @@ export function registerPiaductGuardrails(
       return { block: true, reason: hookVerdict.reason };
     }
     if (hookVerdict.action === "ask") {
-      if (
-        isNonInteractiveTurn(turnCtx?.turnSource, process.env) ||
-        !ctx.hasUI ||
-        typeof ctx.ui?.confirm !== "function"
-      ) {
+      if (isNonInteractiveTurn(turnCtx?.turnSource, process.env) || !ctx.hasUI) {
+        return { block: true, reason: hookVerdict.reason };
+      }
+      const ruleKey =
+        hookVerdict.ruleKey ||
+        extractGuardRuleKey(hookVerdict.reason || "", hookVerdict.hookToolName || event.toolName);
+      if (hookVerdict.askMode === "select" && !hookVerdict.onceOnly) {
+        if (runAllowedRules.has(ruleKey)) {
+          return;
+        }
+        if (typeof ctx.ui?.select === "function") {
+          const { title, message } = formatApprovalPrompt({
+            toolName: event.toolName,
+            hookToolName: hookVerdict.hookToolName,
+            input,
+            reason: hookVerdict.reason,
+          });
+          const allowRunOption = `Allow ${ruleKey} for this run`;
+          const rawSelectTitle = `${title}\n${message}`;
+          const selectTitle =
+            rawSelectTitle.length > 800 ? `${rawSelectTitle.slice(0, 797)}...` : rawSelectTitle;
+          const choice = await ctx.ui.select(selectTitle, ["Allow once", allowRunOption, "Deny"]);
+          if (choice === allowRunOption) {
+            runAllowedRules.add(ruleKey);
+            return;
+          }
+          if (choice === "Allow once") {
+            return;
+          }
+          return { block: true, reason: `User declined approval: ${hookVerdict.reason}` };
+        }
+      }
+      if (typeof ctx.ui?.confirm !== "function") {
         return { block: true, reason: hookVerdict.reason };
       }
       const { title, message } = formatApprovalPrompt({

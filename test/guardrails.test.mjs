@@ -313,3 +313,170 @@ test("registerPiaductGuardrails wires askBehavior=confirm through ctx.ui.confirm
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("registerPiaductGuardrails supports askBehavior=select with per-run cache, agent_end reset, and onceOnlyPatterns", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "piaduct-select-test-"));
+  try {
+    const hookScript = path.join(tmpDir, "hook.mjs");
+    fs.writeFileSync(
+      hookScript,
+      [
+        'import fs from "node:fs";',
+        'const ev = JSON.parse(fs.readFileSync(0, "utf8"));',
+        'const cmd = String(ev.tool_input?.command || "");',
+        'if (cmd.includes("git push origin main")) {',
+        '  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "Правило git-push-main: pushing main requires per-call approval" } }));',
+        '} else if (ev.tool_name.startsWith("mcp__tracker")) {',
+        '  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "Правило tracker-write: writes to tracker" } }));',
+        "}",
+      ].join("\n"),
+    );
+
+    const hooks = [
+      {
+        command: process.execPath,
+        args: [hookScript],
+        askBehavior: "select",
+        onceOnlyPatterns: ["git-push-main"],
+        hardDenyPatterns: ["chbeam-dwh-prod-user"],
+      },
+    ];
+
+    const handlers = new Map();
+    const fakePi = {
+      on(ev, fn) {
+        handlers.set(ev, fn);
+      },
+    };
+    const turnCtx = { turnSource: "human" };
+    const cfg = {
+      ...defaultProfileConfig("test", "personal"),
+      preToolHooks: hooks,
+    };
+    registerPiaductGuardrails(fakePi, cfg, turnCtx);
+
+    const onToolCall = handlers.get("tool_call");
+    const onAgentEnd = handlers.get("agent_end");
+    const onAgentStart = handlers.get("agent_start");
+    assert.equal(typeof onToolCall, "function");
+    assert.equal(typeof onAgentEnd, "function");
+    assert.equal(typeof onAgentStart, "function");
+
+    let selectCalls = 0;
+    let confirmCalls = 0;
+    let lastSelectOptions = [];
+
+    // 1) Allow once -> asks again on second call
+    const ctxAllowOnce = {
+      hasUI: true,
+      model: { provider: "piaduct" },
+      ui: {
+        select: async (_title, options) => {
+          selectCalls += 1;
+          lastSelectOptions = options;
+          return "Allow once";
+        },
+        confirm: async () => (++confirmCalls, true),
+      },
+    };
+    assert.equal(await onToolCall({ toolName: "mcp__tracker__create", input: { i: 1 } }, ctxAllowOnce), undefined);
+    assert.equal(selectCalls, 1);
+    assert.deepEqual(lastSelectOptions, ["Allow once", "Allow tracker-write for this run", "Deny"]);
+
+    // 2) Allow for this run -> subsequent tracker-write calls skip dialog during same run
+    const ctxAllowRun = {
+      hasUI: true,
+      model: { provider: "piaduct" },
+      ui: {
+        select: async (_title, options) => {
+          selectCalls += 1;
+          return options[1];
+        },
+        confirm: async () => (++confirmCalls, true),
+      },
+    };
+    assert.equal(await onToolCall({ toolName: "mcp__tracker__create", input: { i: 2 } }, ctxAllowRun), undefined);
+    assert.equal(selectCalls, 2);
+    assert.equal(await onToolCall({ toolName: "mcp__tracker__link", input: { i: 3 } }, ctxAllowRun), undefined);
+    assert.equal(selectCalls, 2); // cached for run!
+
+    // 3) onceOnlyPatterns -> always uses confirm (never select, never cached across calls)
+    assert.equal(await onToolCall({ toolName: "bash", input: { command: "git push origin main" } }, ctxAllowRun), undefined);
+    assert.equal(await onToolCall({ toolName: "bash", input: { command: "git push origin main" } }, ctxAllowRun), undefined);
+    assert.equal(confirmCalls, 2);
+    assert.equal(selectCalls, 2);
+
+    // 4) agent_end clears run-scoped cache -> prompts again in next run
+    await onAgentEnd();
+    assert.equal(await onToolCall({ toolName: "mcp__tracker__create", input: { i: 4 } }, ctxAllowOnce), undefined);
+    assert.equal(selectCalls, 3);
+
+    // 5) automation_api fails closed without select or confirm even if rule had select mode
+    turnCtx.turnSource = "automation_api";
+    const blockedAuto = await onToolCall({ toolName: "mcp__tracker__create", input: { i: 5 } }, ctxAllowRun);
+    assert.equal(blockedAuto.block, true);
+    assert.equal(selectCalls, 3);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("blockLocalMemoryWrites blocks MEMORY.md and memory/*.md mutations while allowing reads and allowlisted files", () => {
+  const cfg = {
+    ...defaultProfileConfig("test", "corporate"),
+    blockLocalMemoryWrites: true,
+    allowLocalMemoryFiles: ["weekly-status.md", "memory/shadow-special.md"],
+  };
+
+  // Blocked write/edit on MEMORY.md and memory/*.md
+  const w1 = evaluateToolCall({
+    toolName: "write",
+    input: { path: "/tmp/bots/chief/MEMORY.md", content: "hi" },
+    config: cfg,
+    denyRules: [],
+  });
+  assert.equal(w1.block, true);
+  assert.equal(w1.terminate, false);
+
+  const e1 = evaluateToolCall({
+    toolName: "edit",
+    input: { path: "memory/active-tracks.md" },
+    config: cfg,
+    denyRules: [],
+  });
+  assert.equal(e1.block, true);
+  assert.equal(e1.terminate, false);
+
+  // Blocked bash writes
+  const b1 = evaluateToolCall({
+    toolName: "bash",
+    input: { command: "echo '- note' >> MEMORY.md" },
+    config: cfg,
+    denyRules: [],
+  });
+  assert.equal(b1.block, true);
+  assert.equal(b1.terminate, false);
+
+  const b2 = evaluateToolCall({
+    toolName: "bash",
+    input: { command: "cat <<'EOF' > /tmp/bot/memory/notes.md\nhello\nEOF" },
+    config: cfg,
+    denyRules: [],
+  });
+  assert.equal(b2.block, true);
+
+  // Allowed bash reads
+  for (const cmd of ["cat MEMORY.md", "grep -n track memory/notes.md", "head -n 20 /tmp/bot/MEMORY.md"]) {
+    const r = evaluateToolCall({ toolName: "bash", input: { command: cmd }, config: cfg, denyRules: [] });
+    assert.equal(r.block, false, `Expected read to pass: ${cmd}`);
+  }
+
+  // Allowed allowlisted memory files
+  for (const p of [
+    "/tmp/bots/duty/memory/weekly-status.md",
+    "/tmp/bots/eng/memory/shadow-special.md",
+  ]) {
+    const a = evaluateToolCall({ toolName: "write", input: { path: p }, config: cfg, denyRules: [] });
+    assert.equal(a.block, false, `Expected allowlisted file to pass: ${p}`);
+  }
+});

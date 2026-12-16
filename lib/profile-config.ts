@@ -49,8 +49,9 @@ export interface ExternalPreToolHookConfig {
   matcher?: string;
   timeoutMs?: number;
   blockOnAsk?: boolean;
-  askBehavior?: "block" | "confirm" | "allow";
+  askBehavior?: "block" | "confirm" | "select" | "allow";
   hardDenyPatterns?: string[];
+  onceOnlyPatterns?: string[];
 }
 
 export interface PiaductProfileConfig {
@@ -61,6 +62,8 @@ export interface PiaductProfileConfig {
   router?: RouterProfileConfig;
   protectedPaths?: string[];
   blockRouteChange?: boolean;
+  blockLocalMemoryWrites?: boolean;
+  allowLocalMemoryFiles?: string[];
   denyOverlayFiles?: string[];
   preToolHooks?: ExternalPreToolHookConfig[];
   toolResultMaxChars?: number;
