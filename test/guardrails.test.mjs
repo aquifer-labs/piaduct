@@ -6,7 +6,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { defaultProfileConfig } from "../lib/profile-config.ts";
-import { evaluateToolCall, loadDenyOverlays } from "../extensions/guardrails.ts";
+import {
+  evaluateToolCall,
+  loadDenyOverlays,
+  normalizeHookToolName,
+  runExternalPreToolHooks,
+} from "../extensions/guardrails.ts";
 
 test("blocks destructive bash commands targeting protected paths", () => {
   const cfg = defaultProfileConfig("personal", "personal");
@@ -98,4 +103,77 @@ test("blocks tool execution when a blocked provider is manually active", () => {
     denyRules: [],
   });
   assert.equal(res.block, true);
+});
+
+test("runExternalPreToolHooks handles deny/ask/allow decisions and skips non-matching read tools", () => {
+  assert.equal(normalizeHookToolName("bash"), "Bash");
+  assert.equal(normalizeHookToolName("write"), "Write");
+  assert.equal(normalizeHookToolName("edit"), "Edit");
+  assert.equal(normalizeHookToolName("mcp__svc__item"), "mcp__svc__item");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "piaduct-exthook-test-"));
+  try {
+    const hookScript = path.join(tmpDir, "hook.mjs");
+    fs.writeFileSync(
+      hookScript,
+      [
+        'import fs from "node:fs";',
+        'const ev = JSON.parse(fs.readFileSync(0, "utf8"));',
+        'const cmd = String(ev.tool_input?.command || "");',
+        'if (ev.tool_name === "mcp__svc__delete_item" || cmd.includes("forbidden")) {',
+        '  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "Denied by policy" } }));',
+        '} else if (cmd.includes("risky")) {',
+        '  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "Approval required" } }));',
+        "}",
+      ].join("\n"),
+    );
+
+    const denyHook = [{ command: process.execPath, args: [hookScript], blockOnAsk: true }];
+
+    const denied = runExternalPreToolHooks({
+      toolName: "bash",
+      input: { command: "echo forbidden" },
+      hooks: denyHook,
+    });
+    assert.equal(denied.block, true);
+    assert.equal(denied.reason, "Denied by policy");
+
+    const askBlocked = runExternalPreToolHooks({
+      toolName: "bash",
+      input: { command: "echo risky" },
+      hooks: denyHook,
+    });
+    assert.equal(askBlocked.block, true);
+    assert.equal(askBlocked.reason, "Approval required");
+
+    const askAllowed = runExternalPreToolHooks({
+      toolName: "bash",
+      input: { command: "echo risky" },
+      hooks: [{ command: process.execPath, args: [hookScript], blockOnAsk: false }],
+    });
+    assert.equal(askAllowed.block, false);
+
+    const mcpDenied = runExternalPreToolHooks({
+      toolName: "mcp__svc__delete_item",
+      input: { id: "1" },
+      hooks: denyHook,
+    });
+    assert.equal(mcpDenied.block, true);
+
+    const readSkipped = runExternalPreToolHooks({
+      toolName: "read",
+      input: { path: "forbidden.txt" },
+      hooks: [{ command: "/nonexistent/should-not-run" }],
+    });
+    assert.equal(readSkipped.block, false);
+
+    const allowed = runExternalPreToolHooks({
+      toolName: "bash",
+      input: { command: "git status" },
+      hooks: denyHook,
+    });
+    assert.equal(allowed.block, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

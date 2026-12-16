@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import {
   expandEnvAndHome,
   isProviderAllowed,
+  type ExternalPreToolHookConfig,
   type PiaductProfileConfig,
 } from "../lib/profile-config.ts";
 
@@ -223,6 +225,86 @@ export function evaluateToolCall(params: {
   return { block: false };
 }
 
+export const DEFAULT_EXTERNAL_HOOK_MATCHER = /^(?:Bash|Write|Edit|mcp__.*)$/;
+
+/** Map Pi tool names to Claude-Code-compatible PreToolUse hook tool names. */
+export function normalizeHookToolName(toolName: string): string {
+  const lower = toolName.trim().toLowerCase();
+  if (lower === "bash" || lower === "powershell") return "Bash";
+  if (lower === "write") return "Write";
+  if (lower === "edit") return "Edit";
+  return toolName;
+}
+
+/** Execute configured external Claude-Code-compatible PreToolUse hooks (fail-open unless deny/ask returned). */
+export function runExternalPreToolHooks(params: {
+  toolName: string;
+  input: Record<string, unknown>;
+  cwd?: string;
+  hooks: readonly ExternalPreToolHookConfig[] | undefined;
+  env?: Record<string, string | undefined>;
+}): { block: boolean; reason?: string } {
+  const hooks = params.hooks || [];
+  if (hooks.length === 0) return { block: false };
+
+  const hookToolName = normalizeHookToolName(params.toolName);
+  const envMap = params.env || process.env;
+
+  for (const hook of hooks) {
+    if (!hook.command) continue;
+    let matcher: RegExp;
+    try {
+      matcher = hook.matcher ? new RegExp(hook.matcher) : DEFAULT_EXTERNAL_HOOK_MATCHER;
+    } catch {
+      continue;
+    }
+    if (!matcher.test(hookToolName)) continue;
+
+    const cmdPath = expandEnvAndHome(hook.command, envMap).value;
+    if (!cmdPath || (cmdPath.includes("/") && !fs.existsSync(cmdPath))) {
+      continue;
+    }
+
+    const args = Array.isArray(hook.args)
+      ? hook.args.map((a) => expandEnvAndHome(String(a), envMap).value)
+      : [];
+    const payload = JSON.stringify({
+      hook_event_name: "PreToolUse",
+      tool_name: hookToolName,
+      tool_input: params.input || {},
+      ...(params.cwd ? { cwd: params.cwd } : {}),
+    });
+    const timeoutMs = Math.min(Math.max(Number(hook.timeoutMs || 5000), 500), 30000);
+
+    const res = spawnSync(cmdPath, args, {
+      input: payload,
+      encoding: "utf8",
+      timeout: timeoutMs,
+      env: { ...process.env, ...(params.env || {}) },
+    });
+    const outText = (res.stdout || "").trim();
+    if (!outText) continue;
+
+    let parsed: any;
+    try {
+      parsed = JSON.parse(outText);
+    } catch {
+      continue;
+    }
+    const hookOut = parsed?.hookSpecificOutput ?? parsed;
+    const decision = String(hookOut?.permissionDecision ?? hookOut?.decision ?? "").toLowerCase();
+    const reason = String(hookOut?.permissionDecisionReason ?? hookOut?.reason ?? "").trim();
+    if (decision === "deny" || (decision === "ask" && hook.blockOnAsk !== false)) {
+      return {
+        block: true,
+        reason: reason || `Blocked by external PreToolUse hook (${path.basename(cmdPath)}).`,
+      };
+    }
+  }
+
+  return { block: false };
+}
+
 export function registerPiaductGuardrails(pi: ExtensionAPI, config: PiaductProfileConfig): void {
   const { rules, warnings } = loadDenyOverlays(config.denyOverlayFiles);
   let warnedOnce = false;
@@ -269,15 +351,25 @@ export function registerPiaductGuardrails(pi: ExtensionAPI, config: PiaductProfi
   });
 
   pi.on("tool_call", async (event: ToolCallEvent, ctx) => {
+    const input = (event.input || {}) as Record<string, unknown>;
     const verdict = evaluateToolCall({
       toolName: event.toolName,
-      input: (event.input || {}) as Record<string, unknown>,
+      input,
       activeProvider: ctx.model?.provider === "piaduct" ? undefined : ctx.model?.provider,
       config,
       denyRules: rules,
     });
     if (verdict.block) {
       return { block: true, reason: verdict.reason, terminate: true };
+    }
+    const hookVerdict = runExternalPreToolHooks({
+      toolName: event.toolName,
+      input,
+      cwd: process.cwd(),
+      hooks: config.preToolHooks,
+    });
+    if (hookVerdict.block) {
+      return { block: true, reason: hookVerdict.reason };
     }
   });
 }

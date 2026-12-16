@@ -43,6 +43,14 @@ export interface ArtesianProfileConfig {
   dreamOnCompact?: boolean;
 }
 
+export interface ExternalPreToolHookConfig {
+  command: string;
+  args?: string[];
+  matcher?: string;
+  timeoutMs?: number;
+  blockOnAsk?: boolean;
+}
+
 export interface PiaductProfileConfig {
   profileName: string;
   profileKind: ProfileKind;
@@ -52,6 +60,7 @@ export interface PiaductProfileConfig {
   protectedPaths?: string[];
   blockRouteChange?: boolean;
   denyOverlayFiles?: string[];
+  preToolHooks?: ExternalPreToolHookConfig[];
   toolResultMaxChars?: number;
   maxConcurrentDelegates?: number;
   artesian?: ArtesianProfileConfig;
@@ -115,6 +124,7 @@ export function defaultProfileConfig(
     protectedPaths: [],
     blockRouteChange: false,
     denyOverlayFiles: [],
+    preToolHooks: [],
     toolResultMaxChars: 24_000,
     artesian: {
       enabled: true,
@@ -170,6 +180,17 @@ export function loadProfileConfig(
       denyOverlayFiles: Array.isArray(parsed.denyOverlayFiles)
         ? parsed.denyOverlayFiles
         : base.denyOverlayFiles,
+      preToolHooks: Array.isArray(parsed.preToolHooks)
+        ? parsed.preToolHooks
+            .filter((h): h is ExternalPreToolHookConfig => Boolean(h && typeof h.command === "string"))
+            .map((h) => ({
+              ...h,
+              command: expandEnvAndHome(h.command, env).value,
+              args: Array.isArray(h.args)
+                ? h.args.map((a) => expandEnvAndHome(String(a), env).value)
+                : undefined,
+            }))
+        : base.preToolHooks,
       router: {
         ...base.router,
         ...(parsed.router || {}),
