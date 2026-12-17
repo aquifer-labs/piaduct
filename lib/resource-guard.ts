@@ -288,7 +288,7 @@ export function evaluateResourceAdmission(params: {
     snapshot,
     swapoutsDelta = 0,
     maxAgentRssBytes = 12 * GIB,
-    minAvailablePercent = 25,
+    minAvailablePercent = snapshot.platform === "darwin" ? 15 : 25,
   } = params;
 
   let swapMode = "below_1g";
