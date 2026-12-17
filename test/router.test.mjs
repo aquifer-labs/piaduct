@@ -670,3 +670,60 @@ test("unwrapOrcaEnvelope + classifyTurnSource isolate Orca 48h chat headers, fir
     );
   }
 });
+
+test("orchestrator mode keeps human turns on Google, injects orchestrator guideline on human turns only, and stays ToS-safe on wakes", async () => {
+  const { normalizeRouterMode, registerPiaductRouter } = await import("../extensions/router.ts");
+  assert.equal(normalizeRouterMode("orchestrator"), "orchestrator");
+
+  const base = defaultProfileConfig("orch", "personal");
+  const cfg = {
+    ...base,
+    router: {
+      ...base.router,
+      defaultMode: "orchestrator",
+      autonomousWakeMode: "codex",
+      automationMode: "api",
+    },
+  };
+
+  const reg = {
+    find(provider, id) {
+      return { provider, id };
+    },
+    hasConfiguredAuth() {
+      return true;
+    },
+  };
+
+  // Human turn routes to Neon High; autonomous wake still goes to Codex; [Routine:api] still goes to Paid API
+  const humanDec = resolveTurnRouteDecision({ activeMode: "orchestrator", prompt: "Inspect repo", config: cfg });
+  assert.equal(humanDec.mode, "orchestrator");
+  assert.equal(humanDec.turnSource, "human");
+  const hPick = selectRoute({ mode: humanDec.mode, reason: "user", turnSource: "human", virtualThinking: "high", registry: reg, config: cfg });
+  assert.equal(hPick.provider, "google-ai-ultra");
+  assert.equal(hPick.modelId, "gemini-4-neon");
+
+  const wakeDec = resolveTurnRouteDecision({ activeMode: "orchestrator", prompt: "Tidy-up: tidy your memory.", config: cfg });
+  assert.equal(wakeDec.mode, "codex");
+
+  const handlers = new Map();
+  const fakePi = {
+    on(ev, fn) {
+      handlers.set(ev, fn);
+    },
+    registerVirtualModel() {},
+    registerCommand() {},
+    appendEntry() {},
+  };
+  const turnCtx = { turnSource: "human" };
+  registerPiaductRouter(fakePi, cfg, turnCtx);
+
+  const gHuman = [];
+  await handlers.get("before_agent_start")({ prompt: "Plan rollout", systemPromptOptions: { promptGuidelines: gHuman } });
+  assert.equal(gHuman.length, 1);
+  assert.match(gHuman[0], /role=review/);
+
+  const gWake = [];
+  await handlers.get("before_agent_start")({ prompt: "Tidy-up: tidy your memory.", systemPromptOptions: { promptGuidelines: gWake } });
+  assert.equal(gWake.length, 0);
+});

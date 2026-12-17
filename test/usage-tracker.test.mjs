@@ -10,7 +10,9 @@ import {
   extractCommandSignature,
   extractMcpToolRef,
   extractSkillNameFromPath,
+  formatQuotaUsageReport,
   formatUsageAuditReport,
+  recordModelUsage,
   recordUsageEvent,
   registerPiaductUsageTracker,
 } from "../extensions/usage-tracker.ts";
@@ -150,6 +152,88 @@ test("registerPiaductUsageTracker persists on agent_end without adding prompt gu
     else process.env.PIADUCT_USAGE_FILE = prevUsageFile;
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+    if (prevSubagent === undefined) delete process.env.PIADUCT_SUBAGENT;
+    else process.env.PIADUCT_SUBAGENT = prevSubagent;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("recordModelUsage and /quota-usage aggregate per-model tokens, cache hits, and windows cleanly", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "piaduct-quota-test-"));
+  const usageFile = path.join(tmpDir, "usage-quota.json");
+  const prevUsageFile = process.env.PIADUCT_USAGE_FILE;
+  const prevSubagent = process.env.PIADUCT_SUBAGENT;
+  process.env.PIADUCT_USAGE_FILE = usageFile;
+  delete process.env.PIADUCT_SUBAGENT;
+
+  try {
+    const store = createEmptyUsageStore("oktech", "2026-12-17T10:00:00Z");
+    recordModelUsage(
+      store,
+      { provider: "google-ai-ultra", modelId: "gemini-4-neon", input: 1000, cacheRead: 3000, output: 200, costUsd: 0 },
+      "2026-12-17T10:00:00Z",
+    );
+    recordModelUsage(
+      store,
+      { provider: "openai-codex", modelId: "gpt-6.2-sol", input: 500, cacheRead: 500, output: 100, costUsd: 0.012 },
+      "2026-12-16T09:00:00Z",
+    );
+    recordModelUsage(
+      store,
+      { provider: "google", modelId: "gemini-4-hydrogen", input: 400, cacheRead: 0, output: 50, costUsd: 0.004 },
+      "2026-12-01T09:00:00Z",
+    );
+
+    const nowMs = Date.parse("2026-12-17T12:00:00Z");
+    const todayRep = formatQuotaUsageReport({ store, window: "today", nowMs });
+    assert.match(todayRep, /google-ai-ultra\/gemini-4-neon: turns=1 in=1000 cacheR=3000 \(75%\) out=200 \(subscription\/0\$\)/);
+    assert.equal(todayRep.includes("gpt-6.2-sol"), false);
+
+    const weekRep = formatQuotaUsageReport({ store, window: "7d", nowMs });
+    assert.match(weekRep, /gemini-4-neon/);
+    assert.match(weekRep, /gpt-6\.2-sol.*est=\$0\.0120/);
+    assert.equal(weekRep.includes("gemini-4-hydrogen"), false);
+
+    const allRep = formatQuotaUsageReport({ store, window: "all", nowMs });
+    assert.match(allRep, /gemini-4-hydrogen/);
+
+    // Verify message_end hook and /quota-usage command persistence
+    const handlers = new Map();
+    const commands = new Map();
+    const fakePi = {
+      on(ev, fn) {
+        handlers.set(ev, fn);
+      },
+      registerCommand(name, spec) {
+        commands.set(name, spec);
+      },
+    };
+    const handle = registerPiaductUsageTracker(fakePi, defaultProfileConfig("quota-prof", "personal"));
+    await handlers.get("message_end")({
+      message: {
+        role: "assistant",
+        provider: "google-ai-ultra",
+        model: "gemini-4-neon",
+        usage: { input: 200, output: 40, cacheRead: 600, cost: { total: 0 } },
+      },
+    });
+    handle.recordModelUsage({ provider: "openai-codex", modelId: "gpt-6.2-sol", turns: 2, input: 100, output: 20, costUsd: 0.005 });
+    await handlers.get("agent_end")();
+
+    const persisted = JSON.parse(fs.readFileSync(usageFile, "utf8"));
+    assert.equal(persisted.modelUsage["google-ai-ultra/gemini-4-neon"].turns, 1);
+    assert.equal(persisted.modelUsage["openai-codex/gpt-6.2-sol"].turns, 2);
+
+    const notes = [];
+    await commands.get("quota-usage").handler("all", {
+      ui: { notify: (msg) => notes.push(msg) },
+    });
+    assert.equal(notes.length, 1);
+    assert.match(notes[0], /google-ai-ultra\/gemini-4-neon/);
+    assert.match(notes[0], /openai-codex\/gpt-6\.2-sol/);
+  } finally {
+    if (prevUsageFile === undefined) delete process.env.PIADUCT_USAGE_FILE;
+    else process.env.PIADUCT_USAGE_FILE = prevUsageFile;
     if (prevSubagent === undefined) delete process.env.PIADUCT_SUBAGENT;
     else process.env.PIADUCT_SUBAGENT = prevSubagent;
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -480,3 +480,35 @@ test("blockLocalMemoryWrites blocks MEMORY.md and memory/*.md mutations while al
     assert.equal(a.block, false, `Expected allowlisted file to pass: ${p}`);
   }
 });
+
+test("runExternalPreToolHooks forwards scratchpad_dir and session_id from environment", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "piaduct-scratch-test-"));
+  try {
+    const hookScript = path.join(tmpDir, "hook.mjs");
+    const captureFile = path.join(tmpDir, "captured.json");
+    fs.writeFileSync(
+      hookScript,
+      [
+        'import fs from "node:fs";',
+        'const raw = fs.readFileSync(0, "utf8");',
+        `fs.writeFileSync(${JSON.stringify(captureFile)}, raw);`,
+      ].join("\n"),
+    );
+
+    const res = runExternalPreToolHooks({
+      toolName: "bash",
+      input: { command: "rm -rf /tmp/scratch/sub" },
+      hooks: [{ command: process.execPath, args: [hookScript] }],
+      env: {
+        ORCA_CHAT_SCRATCH_DIR: "/tmp/scratch",
+        ORCA_SESSION_ID: "sess-xyz",
+      },
+    });
+    assert.equal(res.block, false);
+    const seen = JSON.parse(fs.readFileSync(captureFile, "utf8"));
+    assert.equal(seen.scratchpad_dir, "/tmp/scratch");
+    assert.equal(seen.session_id, "sess-xyz");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

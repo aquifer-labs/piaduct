@@ -39,8 +39,23 @@ export type TurnSource =
   | "automation_api"
   | "automation_codex";
 
-const VALID_MODES: readonly RouterMode[] = ["google", "api", "hybrid", "codex", "judge", "local"];
-const PERSISTENT_MODES: readonly RouterMode[] = ["google", "api", "hybrid", "codex", "local"];
+const VALID_MODES: readonly RouterMode[] = [
+  "google",
+  "api",
+  "hybrid",
+  "codex",
+  "orchestrator",
+  "judge",
+  "local",
+];
+const PERSISTENT_MODES: readonly RouterMode[] = [
+  "google",
+  "api",
+  "hybrid",
+  "codex",
+  "orchestrator",
+  "local",
+];
 
 export function normalizeRouterMode(raw: string | undefined): RouterMode | undefined {
   const v = (raw || "").trim().toLowerCase();
@@ -640,7 +655,11 @@ export function resolvePersistedRouterMode(
 
 export interface PiaductTurnContext {
   turnSource: TurnSource;
+  lastProvider?: string;
 }
+
+const ORCHESTRATOR_GUIDELINE =
+  "Orchestrator mode: keep planning and synthesis in the main turn, and delegate independent subtasks via the delegate tool (role=google for daily worker, role=codex for code execution, role=scout for read-only recon, role=review for cross-vendor second opinion).";
 
 export function registerPiaductRouter(
   pi: ExtensionAPI,
@@ -694,6 +713,16 @@ export function registerPiaductRouter(
     if (turnCtx && typeof event?.prompt === "string") {
       turnCtx.turnSource = classifyTurnSource(event.prompt);
     }
+    if (
+      activeMode === "orchestrator" &&
+      (turnCtx?.turnSource ?? "human") === "human" &&
+      process.env.PIADUCT_SUBAGENT !== "1"
+    ) {
+      const guidelines = event?.systemPromptOptions?.promptGuidelines;
+      if (Array.isArray(guidelines) && !guidelines.includes(ORCHESTRATOR_GUIDELINE)) {
+        guidelines.push(ORCHESTRATOR_GUIDELINE);
+      }
+    }
   });
 
   pi.registerVirtualModel({
@@ -746,6 +775,7 @@ export function registerPiaductRouter(
         registry: ctx.modelRegistry as MinimalModelRegistry,
         config: cfg,
       });
+      if (turnCtx) turnCtx.lastProvider = picked.provider;
       return {
         model: picked.model as any,
         thinkingLevel: picked.thinkingLevel,
@@ -755,12 +785,21 @@ export function registerPiaductRouter(
 
   pi.registerCommand("router", {
     description:
-      "Show or switch Piaduct routing mode: google | api | hybrid | codex | judge | local [model] | triage on|off | status",
+      "Show or switch Piaduct routing mode: google | api | hybrid | codex | orchestrator | judge | local [model] | triage on|off | status",
     getArgumentCompletions(prefix) {
       const p = prefix.trim().toLowerCase();
-      const opts = ["google", "api", "hybrid", "codex", "judge", "local", "triage on", "triage off", "status"].filter(
-        (x) => x.startsWith(p),
-      );
+      const opts = [
+        "google",
+        "api",
+        "hybrid",
+        "codex",
+        "orchestrator",
+        "judge",
+        "local",
+        "triage on",
+        "triage off",
+        "status",
+      ].filter((x) => x.startsWith(p));
       return opts.length ? opts.map((value) => ({ value, label: value })) : null;
     },
     async handler(args, ctx) {
@@ -804,7 +843,7 @@ export function registerPiaductRouter(
       const next = normalizeRouterMode(arg);
       if (!next) {
         ctx.ui?.notify?.(
-          "Usage: /router [google|api|hybrid|codex|judge|local [model]|triage on|off|status]",
+          "Usage: /router [google|api|hybrid|codex|orchestrator|judge|local [model]|triage on|off|status]",
           "warning",
         );
         return;

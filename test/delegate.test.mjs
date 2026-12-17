@@ -123,3 +123,25 @@ test("resolveWorkerTarget blocks consumer OAuth on non-human turns and routes cl
   assert.equal(apiScout.modelId, "gemini-3.5-flash-lite");
   assert.equal(apiScout.readOnly, true);
 });
+
+test("resolveWorkerTarget review role selects cross-vendor read-only judge safely", () => {
+  const cfg = defaultProfileConfig("personal", "personal");
+
+  // Parent is Google -> cross-vendor review goes to Codex Sol
+  const fromGoogle = resolveWorkerTarget("review", cfg, undefined, "human", "google-ai-ultra");
+  assert.equal(fromGoogle.provider, "openai-codex");
+  assert.equal(fromGoogle.modelId, "gpt-6.2-sol");
+  assert.equal(fromGoogle.readOnly, true);
+
+  // Parent is Codex on interactive human turn -> cross-vendor review goes to Google Neon
+  const fromCodexHuman = resolveWorkerTarget("review", cfg, undefined, "human", "openai-codex");
+  assert.equal(fromCodexHuman.provider, "google-ai-ultra");
+  assert.equal(fromCodexHuman.modelId, "gemini-4-neon");
+  assert.equal(fromCodexHuman.readOnly, true);
+
+  // Parent is Codex on autonomous wake -> never uses consumer google-ai-ultra; uses Paid API Google Neon
+  const fromCodexWake = resolveWorkerTarget("review", cfg, undefined, "autonomous_wake", "openai-codex");
+  assert.equal(fromCodexWake.provider, "google");
+  assert.equal(fromCodexWake.modelId, "gemini-4-neon");
+  assert.equal(fromCodexWake.readOnly, true);
+});

@@ -22,11 +22,11 @@ export default function piaductExtension(pi: ExtensionAPI): void {
     });
   }
 
+  const usageTracker = registerPiaductUsageTracker(pi, config);
   registerPiaductRouter(pi, config, turnCtx);
-  registerPiaductDelegate(pi, config, turnCtx);
+  registerPiaductDelegate(pi, config, turnCtx, { onUsage: usageTracker.recordModelUsage });
   registerPiaductGuardrails(pi, config, turnCtx);
   registerPiaductOpenBotCompat(pi, config);
   registerPiaductBudgetMeter(pi, config);
   registerPiaductPstackRoles(pi, config);
-  registerPiaductUsageTracker(pi, config);
 }

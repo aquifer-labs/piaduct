@@ -17,6 +17,31 @@ export interface CountEntry {
   lastUsedAt: string;
 }
 
+export interface ModelUsageEntry {
+  turns: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costUsd: number;
+  lastUsedAt: string;
+}
+
+export interface ModelUsageInput {
+  provider: string;
+  modelId: string;
+  turns?: number;
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  costUsd?: number;
+}
+
+export interface UsageTrackerHandle {
+  recordModelUsage(entry: ModelUsageInput, nowIso?: string): void;
+}
+
 export interface UsageStore {
   version: 1;
   profile: string;
@@ -24,6 +49,8 @@ export interface UsageStore {
   mcpServers: Record<string, McpServerUsageEntry>;
   skills: Record<string, CountEntry>;
   commandPatterns: Record<string, CountEntry>;
+  modelUsage: Record<string, ModelUsageEntry>;
+  dailyModelUsage: Record<string, Record<string, ModelUsageEntry>>;
 }
 
 export type UsageEvent =
@@ -32,6 +59,7 @@ export type UsageEvent =
   | { kind: "command"; signature: string };
 
 const MAX_COMMAND_PATTERNS = 100;
+const MAX_DAILY_MODEL_DAYS = 30;
 
 export function createEmptyUsageStore(profileName: string, nowIso = new Date().toISOString()): UsageStore {
   return {
@@ -41,6 +69,8 @@ export function createEmptyUsageStore(profileName: string, nowIso = new Date().t
     mcpServers: {},
     skills: {},
     commandPatterns: {},
+    modelUsage: {},
+    dailyModelUsage: {},
   };
 }
 
@@ -129,6 +159,55 @@ export function recordUsageEvent(
   return store;
 }
 
+function accumulateModelEntry(
+  targetMap: Record<string, ModelUsageEntry>,
+  key: string,
+  input: ModelUsageInput,
+  nowIso: string,
+): void {
+  const cur = targetMap[key] || {
+    turns: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    costUsd: 0,
+    lastUsedAt: nowIso,
+  };
+  cur.turns += Math.max(0, Number(input.turns ?? 1));
+  cur.inputTokens += Math.max(0, Number(input.input ?? 0));
+  cur.outputTokens += Math.max(0, Number(input.output ?? 0));
+  cur.cacheReadTokens += Math.max(0, Number(input.cacheRead ?? 0));
+  cur.cacheWriteTokens += Math.max(0, Number(input.cacheWrite ?? 0));
+  cur.costUsd += Math.max(0, Number(input.costUsd ?? 0));
+  cur.lastUsedAt = nowIso;
+  targetMap[key] = cur;
+}
+
+export function recordModelUsage(
+  store: UsageStore,
+  input: ModelUsageInput,
+  nowIso: string = new Date().toISOString(),
+): UsageStore {
+  const provider = (input.provider || "unknown").trim() || "unknown";
+  const modelId = (input.modelId || "unknown").trim() || "unknown";
+  const key = `${provider}/${modelId}`;
+  const day = nowIso.slice(0, 10);
+  store.updatedAt = nowIso;
+  if (!store.modelUsage) store.modelUsage = {};
+  if (!store.dailyModelUsage) store.dailyModelUsage = {};
+  accumulateModelEntry(store.modelUsage, key, input, nowIso);
+  if (!store.dailyModelUsage[day]) store.dailyModelUsage[day] = {};
+  accumulateModelEntry(store.dailyModelUsage[day], key, input, nowIso);
+  const days = Object.keys(store.dailyModelUsage).sort();
+  if (days.length > MAX_DAILY_MODEL_DAYS) {
+    for (const oldDay of days.slice(0, days.length - MAX_DAILY_MODEL_DAYS)) {
+      delete store.dailyModelUsage[oldDay];
+    }
+  }
+  return store;
+}
+
 function loadUsageStore(filePath: string, profileName: string): UsageStore {
   try {
     const raw = fs.readFileSync(filePath, "utf8");
@@ -142,6 +221,9 @@ function loadUsageStore(filePath: string, profileName: string): UsageStore {
         skills: parsed.skills && typeof parsed.skills === "object" ? parsed.skills : {},
         commandPatterns:
           parsed.commandPatterns && typeof parsed.commandPatterns === "object" ? parsed.commandPatterns : {},
+        modelUsage: parsed.modelUsage && typeof parsed.modelUsage === "object" ? parsed.modelUsage : {},
+        dailyModelUsage:
+          parsed.dailyModelUsage && typeof parsed.dailyModelUsage === "object" ? parsed.dailyModelUsage : {},
       };
     }
   } catch {
@@ -200,6 +282,13 @@ export function formatUsageAuditReport(params: {
     .slice(0, 6)
     .map(([k, v]) => `${k} (${v.calls}x)`);
 
+  const todayKey = new Date(nowMs).toISOString().slice(0, 10);
+  const todayModels = Object.entries(params.store.dailyModelUsage?.[todayKey] || {})
+    .filter(([, v]) => v.turns > 0)
+    .sort((a, b) => b[1].turns - a[1].turns)
+    .slice(0, 3)
+    .map(([k, v]) => `${k} (${v.turns}t/$${v.costUsd.toFixed(2)})`);
+
   return [
     `Usage Audit (${params.store.profile}, window=${staleDays}d)`,
     `Hot MCPs: ${hotMcps.length ? hotMcps.join(", ") : "none recorded"}`,
@@ -207,6 +296,85 @@ export function formatUsageAuditReport(params: {
     `Stale Skills (${staleSkills.length}/${params.installedSkills.length}): ${staleSkills.length ? staleSkills.join(", ") : "none"}`,
     `Stale MCPs (${staleMcps.length}/${params.configuredMcpServers.length}): ${staleMcps.length ? staleMcps.join(", ") : "none"}`,
     `Repeat command candidates (>=5x): ${repeatedCmds.length ? repeatedCmds.join(", ") : "none"}`,
+    `Today model turns: ${todayModels.length ? todayModels.join(", ") : "none recorded"}`,
+  ].join("\n");
+}
+
+function collectModelBucket(
+  store: UsageStore,
+  window: "today" | "7d" | "all",
+  nowMs: number,
+): Record<string, ModelUsageEntry> {
+  if (window === "all") {
+    return store.modelUsage || {};
+  }
+  const merged: Record<string, ModelUsageEntry> = {};
+  const todayDay = new Date(nowMs).toISOString().slice(0, 10);
+  const minDay = new Date(nowMs - 6 * 86_400_000).toISOString().slice(0, 10);
+  for (const [day, bucket] of Object.entries(store.dailyModelUsage || {})) {
+    if (window === "today" ? day !== todayDay : day < minDay || day > todayDay) continue;
+    for (const [key, entry] of Object.entries(bucket || {})) {
+      const [provider = "unknown", ...rest] = key.split("/");
+      accumulateModelEntry(
+        merged,
+        key,
+        {
+          provider,
+          modelId: rest.join("/") || "unknown",
+          turns: entry.turns,
+          input: entry.inputTokens,
+          output: entry.outputTokens,
+          cacheRead: entry.cacheReadTokens,
+          cacheWrite: entry.cacheWriteTokens,
+          costUsd: entry.costUsd,
+        },
+        entry.lastUsedAt || `${day}T00:00:00Z`,
+      );
+    }
+  }
+  return merged;
+}
+
+export function formatQuotaUsageReport(params: {
+  store: UsageStore;
+  window?: "today" | "7d" | "all";
+  nowMs?: number;
+}): string {
+  const win = params.window ?? "today";
+  const nowMs = params.nowMs ?? Date.now();
+  const bucket = collectModelBucket(params.store, win, nowMs);
+  const entries = Object.entries(bucket)
+    .filter(([, v]) => v.turns > 0)
+    .sort((a, b) => b[1].turns - a[1].turns || b[1].outputTokens - a[1].outputTokens);
+
+  if (entries.length === 0) {
+    return `Quota Usage (${params.store.profile}, window=${win}): no assistant turns recorded yet.`;
+  }
+
+  const byProvider: Record<string, { turns: number; out: number; cost: number }> = {};
+  const lines = entries.map(([key, v]) => {
+    const prov = key.split("/")[0] || "unknown";
+    const agg = byProvider[prov] || { turns: 0, out: 0, cost: 0 };
+    agg.turns += v.turns;
+    agg.out += v.outputTokens;
+    agg.cost += v.costUsd;
+    byProvider[prov] = agg;
+
+    const totalIn = v.inputTokens + v.cacheReadTokens;
+    const cachePct = totalIn > 0 ? Math.round((v.cacheReadTokens / totalIn) * 100) : 0;
+    const costStr = v.costUsd > 0 ? ` est=$${v.costUsd.toFixed(4)}` : " (subscription/0$)";
+    return `- ${key}: turns=${v.turns} in=${v.inputTokens} cacheR=${v.cacheReadTokens} (${cachePct}%) out=${v.outputTokens}${costStr}`;
+  });
+
+  const providerSummary = Object.entries(byProvider)
+    .sort((a, b) => b[1].turns - a[1].turns)
+    .map(([p, s]) => `${p}: ${s.turns}t / ${s.out}out / $${s.cost.toFixed(4)}`)
+    .join(" | ");
+
+  return [
+    `Quota Usage (${params.store.profile}, window=${win})`,
+    `Providers: ${providerSummary}`,
+    ...lines,
   ].join("\n");
 }
 
@@ -258,9 +426,14 @@ function readInstalledNames(config: PiaductProfileConfig): {
   return { installedSkills, configuredMcpServers };
 }
 
-/** Zero-prompt-overhead tracker for MCP servers, skills, and repeated bash signatures + `/usage-audit`. */
-export function registerPiaductUsageTracker(pi: ExtensionAPI, config: PiaductProfileConfig): void {
-  if (process.env.PIADUCT_SUBAGENT === "1") return;
+/** Zero-prompt-overhead tracker for MCP servers, skills, model quota/tokens, and repeated bash signatures. */
+export function registerPiaductUsageTracker(
+  pi: ExtensionAPI,
+  config: PiaductProfileConfig,
+): UsageTrackerHandle {
+  if (process.env.PIADUCT_SUBAGENT === "1") {
+    return { recordModelUsage: () => {} };
+  }
 
   const usagePath = resolveUsageFilePath(config.profileName);
   const store = loadUsageStore(usagePath, config.profileName);
@@ -269,6 +442,11 @@ export function registerPiaductUsageTracker(pi: ExtensionAPI, config: PiaductPro
 
   const record = (ev: UsageEvent) => {
     recordUsageEvent(store, ev);
+    dirty = true;
+  };
+
+  const trackModelUsage = (entry: ModelUsageInput, nowIso?: string) => {
+    recordModelUsage(store, entry, nowIso);
     dirty = true;
   };
 
@@ -322,6 +500,23 @@ export function registerPiaductUsageTracker(pi: ExtensionAPI, config: PiaductPro
     if (sig) record({ kind: "command", signature: sig });
   });
 
+  pi.on("message_end", async (event: any) => {
+    const msg = event?.message;
+    if (msg?.role !== "assistant" || !msg?.usage) return;
+    const u = msg.usage;
+    const costVal = typeof u.cost?.total === "number" ? u.cost.total : typeof u.cost === "number" ? u.cost : 0;
+    trackModelUsage({
+      provider: String(msg.provider || "unknown"),
+      modelId: String(msg.model || "unknown"),
+      turns: 1,
+      input: Number(u.input || u.inputTokens || 0),
+      output: Number(u.output || u.outputTokens || 0),
+      cacheRead: Number(u.cacheRead || u.cacheReadTokens || 0),
+      cacheWrite: Number(u.cacheWrite || u.cacheWriteTokens || 0),
+      costUsd: Number(costVal || 0),
+    });
+  });
+
   pi.on("agent_end" as any, async () => {
     pendingBash.clear();
     if (!dirty) return;
@@ -345,5 +540,17 @@ export function registerPiaductUsageTracker(pi: ExtensionAPI, config: PiaductPro
         ctx.ui?.notify?.(report, "info");
       },
     });
+
+    pi.registerCommand("quota-usage", {
+      description: "Inspect token, cache-hit, and cost breakdown by provider/model: /quota-usage [today|7d|all]",
+      handler: async (args, ctx) => {
+        const raw = String(args || "").trim().toLowerCase();
+        const win = raw === "7d" || raw === "all" || raw === "today" ? raw : "today";
+        const report = formatQuotaUsageReport({ store, window: win });
+        ctx.ui?.notify?.(report, "info");
+      },
+    });
   }
+
+  return { recordModelUsage: trackModelUsage };
 }

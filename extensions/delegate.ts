@@ -7,8 +7,9 @@ import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isProviderAllowed, type PiaductProfileConfig } from "../lib/profile-config.ts";
 import type { PiaductTurnContext, TurnSource } from "./router.ts";
+import type { ModelUsageInput } from "./usage-tracker.ts";
 
-export type WorkerRole = "codex" | "google" | "structured" | "fast" | "scout" | "local";
+export type WorkerRole = "codex" | "google" | "structured" | "fast" | "scout" | "review" | "local";
 export type WorkerThinking = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
 
 export interface ResolvedWorkerTarget {
@@ -34,6 +35,7 @@ export function resolveWorkerTarget(
   config: PiaductProfileConfig,
   thinkingOverride?: WorkerThinking,
   turnSource: TurnSource = "human",
+  parentProvider?: string,
 ): ResolvedWorkerTarget {
   const r = config.router || {};
   const rawPrimary = r.primaryProvider || "google-ai-ultra";
@@ -48,6 +50,7 @@ export function resolveWorkerTarget(
     rawPrimary.startsWith("google") &&
     isProviderAllowed(rawPrimary, config).allowed;
   const effectiveGoogleProvider = apiAllowed ? apiProvider : rawPrimary;
+  const gNeon = r.primaryOrchestratorModel || r.primaryHeavyModel || "gemini-4-neon";
   const gHydrogen = apiAllowed ? r.apiDailyModel || r.primaryDailyModel || "gemini-4-hydrogen" : r.primaryDailyModel || "gemini-4-hydrogen";
   const gFast = apiAllowed ? r.apiFastModel || r.primaryFastModel || "gemini-3.5-flash-lite" : r.primaryFastModel || "gemini-3.5-flash-lite";
   const allowGoogleWorker = apiAllowed || googleAllowed;
@@ -115,6 +118,45 @@ export function resolveWorkerTarget(
             thinkingLevel: thinkingOverride || "medium",
             readOnly: role === "scout",
           };
+      break;
+    case "review":
+      // Cross-vendor read-only review: when parent is Codex, use Google (Ultra on human turns, Paid API on wakes);
+      // when parent is Google/unknown, use Codex.
+      if (parentProvider === workerProvider) {
+        if (googleAllowed) {
+          target = {
+            role,
+            provider: rawPrimary,
+            modelId: gNeon,
+            thinkingLevel: thinkingOverride || "high",
+            readOnly: true,
+          };
+        } else if (!consumerOAuth.has(apiProvider) && isProviderAllowed(apiProvider, config).allowed) {
+          target = {
+            role,
+            provider: apiProvider,
+            modelId: r.apiHeavyModel || gNeon,
+            thinkingLevel: thinkingOverride || "high",
+            readOnly: true,
+          };
+        } else {
+          target = {
+            role,
+            provider: workerProvider,
+            modelId: wSol,
+            thinkingLevel: thinkingOverride || "high",
+            readOnly: true,
+          };
+        }
+      } else {
+        target = {
+          role,
+          provider: workerProvider,
+          modelId: wSol,
+          thinkingLevel: thinkingOverride || "high",
+          readOnly: true,
+        };
+      }
       break;
     case "local":
       target = {
@@ -248,6 +290,7 @@ export function registerPiaductDelegate(
   pi: ExtensionAPI,
   config: PiaductProfileConfig,
   turnCtx?: PiaductTurnContext,
+  opts?: { onUsage?: (entry: ModelUsageInput) => void },
 ): void {
   // Never register delegate inside a delegated worker process.
   if (process.env.PIADUCT_SUBAGENT === "1") return;
@@ -257,13 +300,151 @@ export function registerPiaductDelegate(
   );
   let activeDelegates = 0;
 
+  const runWorker = async (params: {
+    role: WorkerRole;
+    task: string;
+    cwd?: string;
+    thinking?: WorkerThinking;
+    timeoutSec?: number;
+    parentProvider?: string;
+    signal?: AbortSignal;
+    onUpdate?: (update: any) => void;
+    workBaseCwd: string;
+  }): Promise<{ text: string; details: Record<string, unknown>; isError: boolean }> => {
+    if (activeDelegates >= maxConcurrentDelegates) {
+      return {
+        text: `[delegate] Concurrency limit reached (${activeDelegates}/${maxConcurrentDelegates} active delegates). Wait for an active delegate to finish before spawning more.`,
+        details: { activeDelegates, maxConcurrentDelegates },
+        isError: true,
+      };
+    }
+    const turnSource = turnCtx?.turnSource ?? "human";
+    const target = resolveWorkerTarget(
+      params.role,
+      config,
+      params.thinking,
+      turnSource,
+      params.parentProvider,
+    );
+    const args = buildSubagentArgs({ target, task: params.task });
+    const workDir = params.cwd ? path.resolve(params.workBaseCwd, params.cwd) : params.workBaseCwd;
+    const timeoutMs = Math.min(Math.max(Number(params.timeoutSec || 300), 10), 900) * 1000;
+    const piBin = resolvePiBinary();
+    const label = `${target.role} (${target.provider}/${target.modelId}:${target.thinkingLevel})`;
+
+    activeDelegates += 1;
+    params.onUpdate?.({
+      content: [{ type: "text", text: `Running ${label} in ${workDir}...` }],
+      details: { target, workDir, activeDelegates, maxConcurrentDelegates },
+    });
+
+    return await new Promise((resolvePromise) => {
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      let timedOut = false;
+      let aborted = false;
+
+      const child = spawn(piBin, args, {
+        cwd: workDir,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          PIADUCT_SUBAGENT: "1",
+        },
+      });
+
+      const killChild = () => {
+        if (child.killed) return;
+        child.kill("SIGTERM");
+        setTimeout(() => {
+          if (!child.killed) child.kill("SIGKILL");
+        }, 3000).unref();
+      };
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killChild();
+      }, timeoutMs);
+      timer.unref();
+
+      const onAbort = () => {
+        aborted = true;
+        killChild();
+      };
+      if (params.signal?.aborted) onAbort();
+      else params.signal?.addEventListener("abort", onAbort, { once: true });
+
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+      });
+
+      const finish = (exitCode: number | null, errMsg?: string) => {
+        if (settled) return;
+        settled = true;
+        activeDelegates = Math.max(0, activeDelegates - 1);
+        clearTimeout(timer);
+        params.signal?.removeEventListener("abort", onAbort);
+
+        const parsed = parseSubagentJsonl(stdout);
+        if (parsed.usage) {
+          opts?.onUsage?.({
+            provider: target.provider,
+            modelId: target.modelId,
+            turns: parsed.turns,
+            input: parsed.usage.input,
+            output: parsed.usage.output,
+            cacheRead: parsed.usage.cacheRead,
+            costUsd: parsed.usage.cost,
+          });
+        }
+        const usageStr = parsed.usage
+          ? `turns=${parsed.turns} in=${parsed.usage.input} out=${parsed.usage.output} cache=${parsed.usage.cacheRead} $${parsed.usage.cost.toFixed(4)}`
+          : `turns=${parsed.turns}`;
+
+        if (aborted) {
+          resolvePromise({
+            text: `[delegate:${label}] Aborted.`,
+            details: { target, exitCode, aborted: true },
+            isError: true,
+          });
+          return;
+        }
+
+        if (timedOut) {
+          resolvePromise({
+            text: `[delegate:${label}] Timed out after ${timeoutMs / 1000}s.\n${capOutput(parsed.text || stderr)}`,
+            details: { target, exitCode, timedOut: true },
+            isError: true,
+          });
+          return;
+        }
+
+        const failed = Boolean(errMsg || parsed.error || (exitCode !== null && exitCode !== 0));
+        const body = parsed.text || parsed.error || errMsg || stderr.trim() || "(no output)";
+        const header = `[delegate:${label} | ${usageStr}${failed ? ` | exit=${exitCode ?? "err"}` : ""}]`;
+        resolvePromise({
+          text: `${header}\n${capOutput(body)}`,
+          details: { target, exitCode, usage: parsed.usage, error: parsed.error || errMsg },
+          isError: failed,
+        });
+      };
+
+      child.on("error", (err) => finish(null, err.message));
+      child.on("close", (code) => finish(code));
+    });
+  };
+
   pi.registerTool({
     name: "delegate",
     label: "Delegate to worker",
     description:
       "Delegate a focused, self-contained subtask to an isolated Pi worker subprocess on the Piaduct model grid: " +
       "codex (gpt-6.2-sol code executor), google (gemini-4-hydrogen daily worker), structured (gpt-6.1-terra), " +
-      "fast (flash-lite / gpt-6-luna), scout (read-only recon), or local (LM Studio). " +
+      "fast (flash-lite / gpt-6-luna), scout (read-only recon), review (read-only cross-vendor second opinion), or local (LM Studio). " +
       "Workers inherit profile guardrails and never invoke gpt-6.3-astra.",
     parameters: {
       type: "object",
@@ -272,7 +453,7 @@ export function registerPiaductDelegate(
       properties: {
         role: {
           type: "string",
-          enum: ["codex", "google", "structured", "fast", "scout", "local"],
+          enum: ["codex", "google", "structured", "fast", "scout", "review", "local"],
           description: "Worker tier to run the subtask on.",
         },
         task: {
@@ -297,129 +478,57 @@ export function registerPiaductDelegate(
       },
     } as any,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      if (activeDelegates >= maxConcurrentDelegates) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `[delegate] Concurrency limit reached (${activeDelegates}/${maxConcurrentDelegates} active delegates). Wait for an active delegate to finish before spawning more.`,
-            },
-          ],
-          details: { activeDelegates, maxConcurrentDelegates },
-          isError: true,
-        };
-      }
-      const turnSource = turnCtx?.turnSource ?? "human";
-      const target = resolveWorkerTarget(
-        params.role as WorkerRole,
-        config,
-        params.thinking as WorkerThinking | undefined,
-        turnSource,
-      );
-      const args = buildSubagentArgs({ target, task: params.task });
-      const workDir = params.cwd ? path.resolve(ctx.cwd, params.cwd) : ctx.cwd;
-      const timeoutMs = Math.min(Math.max(Number(params.timeoutSec || 300), 10), 900) * 1000;
-      const piBin = resolvePiBinary();
-      const label = `${target.role} (${target.provider}/${target.modelId}:${target.thinkingLevel})`;
-
-      activeDelegates += 1;
-      onUpdate?.({
-        content: [{ type: "text", text: `Running ${label} in ${workDir}...` }],
-        details: { target, workDir, activeDelegates, maxConcurrentDelegates },
+      const parentProvider =
+        ctx.model?.provider && ctx.model.provider !== "piaduct"
+          ? ctx.model.provider
+          : turnCtx?.lastProvider;
+      const res = await runWorker({
+        role: params.role as WorkerRole,
+        task: params.task,
+        cwd: params.cwd,
+        thinking: params.thinking as WorkerThinking | undefined,
+        timeoutSec: params.timeoutSec,
+        parentProvider,
+        signal,
+        onUpdate,
+        workBaseCwd: ctx.cwd,
       });
-
-      return await new Promise((resolvePromise) => {
-        let stdout = "";
-        let stderr = "";
-        let settled = false;
-        let timedOut = false;
-        let aborted = false;
-
-        const child = spawn(piBin, args, {
-          cwd: workDir,
-          stdio: ["ignore", "pipe", "pipe"],
-          env: {
-            ...process.env,
-            PIADUCT_SUBAGENT: "1",
-          },
-        });
-
-        const killChild = () => {
-          if (child.killed) return;
-          child.kill("SIGTERM");
-          setTimeout(() => {
-            if (!child.killed) child.kill("SIGKILL");
-          }, 3000).unref();
-        };
-
-        const timer = setTimeout(() => {
-          timedOut = true;
-          killChild();
-        }, timeoutMs);
-        timer.unref();
-
-        const onAbort = () => {
-          aborted = true;
-          killChild();
-        };
-        if (signal?.aborted) onAbort();
-        else signal?.addEventListener("abort", onAbort, { once: true });
-
-        child.stdout.on("data", (chunk: Buffer) => {
-          stdout += chunk.toString("utf8");
-        });
-        child.stderr.on("data", (chunk: Buffer) => {
-          stderr += chunk.toString("utf8");
-        });
-
-        const finish = (exitCode: number | null, errMsg?: string) => {
-          if (settled) return;
-          settled = true;
-          activeDelegates = Math.max(0, activeDelegates - 1);
-          clearTimeout(timer);
-          signal?.removeEventListener("abort", onAbort);
-
-          const parsed = parseSubagentJsonl(stdout);
-          const usageStr = parsed.usage
-            ? `turns=${parsed.turns} in=${parsed.usage.input} out=${parsed.usage.output} cache=${parsed.usage.cacheRead} $${parsed.usage.cost.toFixed(4)}`
-            : `turns=${parsed.turns}`;
-
-          if (aborted) {
-            resolvePromise({
-              content: [{ type: "text", text: `[delegate:${label}] Aborted.` }],
-              details: { target, exitCode, aborted: true },
-              isError: true,
-            });
-            return;
-          }
-
-          if (timedOut) {
-            resolvePromise({
-              content: [
-                {
-                  type: "text",
-                  text: `[delegate:${label}] Timed out after ${timeoutMs / 1000}s.\n${capOutput(parsed.text || stderr)}`,
-                },
-              ],
-              details: { target, exitCode, timedOut: true },
-              isError: true,
-            });
-            return;
-          }
-
-          const failed = Boolean(errMsg || parsed.error || (exitCode !== null && exitCode !== 0));
-          const body = parsed.text || parsed.error || errMsg || stderr.trim() || "(no output)";
-          const header = `[delegate:${label} | ${usageStr}${failed ? ` | exit=${exitCode ?? "err"}` : ""}]`;
-          resolvePromise({
-            content: [{ type: "text", text: `${header}\n${capOutput(body)}` }],
-            details: { target, exitCode, usage: parsed.usage, error: parsed.error || errMsg },
-            isError: failed,
-          });
-        };
-
-        child.on("error", (err) => finish(null, err.message));
-        child.on("close", (code) => finish(code));
-      });
+      return {
+        content: [{ type: "text", text: res.text }],
+        details: res.details,
+        ...(res.isError ? { isError: true } : {}),
+      };
     },
   });
+
+  if (typeof pi.registerCommand === "function") {
+    pi.registerCommand("second-opinion", {
+      description: "Run a read-only cross-vendor second opinion worker on a prompt/diff: /second-opinion <question>",
+      handler: async (args, ctx) => {
+        const prompt = String(args || "").trim();
+        if (!prompt) {
+          ctx.ui?.notify?.("Usage: /second-opinion <question or file paths to review>", "warning");
+          return;
+        }
+        const parentProvider =
+          ctx.model?.provider && ctx.model.provider !== "piaduct"
+            ? ctx.model.provider
+            : turnCtx?.lastProvider;
+        const res = await runWorker({
+          role: "review",
+          task: prompt,
+          parentProvider,
+          workBaseCwd: (ctx as any)?.cwd || process.cwd(),
+        });
+        ctx.ui?.notify?.(res.text, res.isError ? "warning" : "info");
+        if (typeof (pi as any).sendMessage === "function") {
+          (pi as any).sendMessage({
+            customType: "piaduct-second-opinion",
+            content: res.text,
+            display: true,
+          });
+        }
+      },
+    });
+  }
 }

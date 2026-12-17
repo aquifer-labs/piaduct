@@ -397,11 +397,16 @@ export function runExternalPreToolHooks(params: {
     const args = Array.isArray(hook.args)
       ? hook.args.map((a) => expandEnvAndHome(String(a), envMap).value)
       : [];
+    const scratchpadDir =
+      envMap.ORCA_CHAT_SCRATCH_DIR?.trim() || envMap.PIADUCT_SCRATCHPAD_DIR?.trim() || undefined;
+    const sessionId = envMap.ORCA_SESSION_ID?.trim() || undefined;
     const payload = JSON.stringify({
       hook_event_name: "PreToolUse",
       tool_name: hookToolName,
       tool_input: params.input || {},
       ...(params.cwd ? { cwd: params.cwd } : {}),
+      ...(scratchpadDir ? { scratchpad_dir: scratchpadDir } : {}),
+      ...(sessionId ? { session_id: sessionId } : {}),
     });
     const timeoutMs = Math.min(Math.max(Number(hook.timeoutMs || 5000), 500), 30000);
 

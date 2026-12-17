@@ -5,7 +5,14 @@ import os from "node:os";
 import path from "node:path";
 
 export type ProfileKind = "personal" | "corporate";
-export type RouterMode = "google" | "api" | "hybrid" | "codex" | "judge" | "local";
+export type RouterMode =
+  | "google"
+  | "api"
+  | "hybrid"
+  | "codex"
+  | "orchestrator"
+  | "judge"
+  | "local";
 
 export interface RouterProfileConfig {
   defaultMode?: RouterMode;
