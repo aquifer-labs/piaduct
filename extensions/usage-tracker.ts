@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ToolCallEvent, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import type { PiaductProfileConfig } from "../lib/profile-config.ts";
+import { parseExternalToolName } from "../lib/tool-name.ts";
 
 export interface McpServerUsageEntry {
   calls: number;
@@ -92,12 +93,9 @@ export function extractSkillNameFromPath(filePath: string): string | undefined {
   return match?.[1];
 }
 
-/** Parse `mcp__<server>__<tool>` names exposed by Pi MCP integration. */
+/** Parse external tool identifiers (`mcp__<server>__<tool>` or `<server>/<tool>`) for usage accounting. */
 export function extractMcpToolRef(toolName: string): { server: string; tool: string } | undefined {
-  if (!toolName) return undefined;
-  const match = /^mcp__([a-zA-Z0-9._-]+)__([a-zA-Z0-9._-]+)$/.exec(toolName.trim());
-  if (!match) return undefined;
-  return { server: match[1], tool: match[2] };
+  return parseExternalToolName(toolName);
 }
 
 /** Extract normalized `cmd [subcmd]` signature without flags, paths, URLs, or secrets. */

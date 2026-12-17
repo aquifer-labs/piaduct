@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isOpenBotRuntime, OPENBOT_GUIDELINE } from "../lib/hosts/openbot.ts";
 import type { PiaductProfileConfig } from "../lib/profile-config.ts";
 
-const OPENBOT_GUIDELINE =
-  "In OpenBot chats, never finish a turn with an empty assistant text (even for emoji reactions like 👍 or brief acknowledgements). Always return a concise non-empty acknowledgement unless you called an explicit silent-completion tool.";
+export { isOpenBotRuntime };
 
 const ACK_WORDS = new Set([
   "ok",
@@ -112,13 +112,6 @@ export function withFallbackAssistantText<T extends { content: unknown }>(
     nextContent.push({ type: "text", text: fallbackText });
   }
   return { ...message, content: nextContent };
-}
-
-export function isOpenBotRuntime(
-  config: PiaductProfileConfig,
-  env: Record<string, string | undefined> = process.env,
-): boolean {
-  return env.OPENBOT_AGENT_PROCESS === "1" || config.profileName.startsWith("openbot");
 }
 
 export function registerPiaductOpenBotCompat(

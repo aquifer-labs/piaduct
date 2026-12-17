@@ -4,12 +4,14 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { collectHostScratchpadDirs, resolveHostSessionId } from "./hosts/index.ts";
 import { createTranslator, type TranslateFn } from "./i18n.ts";
 import {
   expandEnvAndHome,
   type NativeGuardConfig,
   type PiaductProfileConfig,
 } from "./profile-config.ts";
+import { expandToolNameCandidates, isBuiltinFileOrShellTool } from "./tool-name.ts";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_RULES_PATH = path.resolve(MODULE_DIR, "default-guard-rules.json");
@@ -714,10 +716,11 @@ function collectScratchRoots(
   ruleset: GuardRuleset,
   env: Record<string, string | undefined>,
   extraDirs: readonly string[] = [],
+  config?: Pick<PiaductProfileConfig, "hosts">,
 ): string[] {
   const roots: string[] = [];
   for (const cand of [
-    env.ORCA_CHAT_SCRATCH_DIR,
+    ...collectHostScratchpadDirs(env, config),
     env.PIADUCT_SCRATCHPAD_DIR,
     ...extraDirs,
   ]) {
@@ -726,7 +729,7 @@ function collectScratchRoots(
       roots.push(resolveLexicalRealpath(expandEnvAndHome(trimmed, env).value));
     }
   }
-  const sessionId = env.ORCA_SESSION_ID?.trim() || "";
+  const sessionId = resolveHostSessionId(env, config) || "";
   if (/^[A-Za-z0-9-]+$/.test(sessionId) && typeof process.getuid === "function") {
     const uid = String(process.getuid());
     for (const rawGlob of ruleset.scratchpad_globs || []) {
@@ -796,10 +799,10 @@ function isPathOutsideScratchpad(
 const SQL_COMMENTS_AND_STRINGS_RE =
   /(--[^\n]*|\/\*[\s\S]*?\*\/)|'(?:\\.|''|[^'\\])*'|"(?:\\.|""|[^"\\])*"/g;
 const SQL_WRITE_RE =
-  /\b(?:insert|update|delete|drop|alter|truncate|create|replace|merge|grant|revoke|optimize|attach|detach|rename|kill|system)\b/i;
+  /\b(?:insert|update|delete|drop|alter|truncate|create|merge|grant|revoke|optimize|attach|detach|rename|kill)\b|\breplace\s+(?:into|table|partition)\b/i;
 const SQL_DESTRUCTIVE_RE =
-  /\b(?:drop|truncate|delete|alter|detach|kill|system)\b/i;
-const SQL_OVERWRITE_RE = /\b(?:overwrite|replace)\b/i;
+  /\b(?:drop|truncate|delete|alter|detach|kill)\b/i;
+const SQL_OVERWRITE_RE = /\b(?:overwrite)\b|\breplace\s+(?:into|table|partition)\b/i;
 
 /** Detect mutating SQL statements statically; ignores comments, string literals, and read-only queries. */
 export function sqlHasWrite(sql: string, ruleset: Pick<GuardRuleset, "sql_read_statements" | "sql_safe_statements" | "sql_ask">): boolean {
@@ -1222,7 +1225,7 @@ export function evaluateNativeGuard(params: {
     const command = typeof input.command === "string" ? input.command : "";
     if (!command.trim()) return { block: false, action: "allow" };
 
-    const roots = collectScratchRoots(ruleset, env, nativeCfg?.extraScratchpadDirs);
+    const roots = collectScratchRoots(ruleset, env, nativeCfg?.extraScratchpadDirs, config);
     const { commands, rawHeads } = parseShellCommands(command);
     const parsedHeads = new Set<string>();
     const vars = new Map<string, string>();
@@ -1290,18 +1293,8 @@ export function evaluateNativeGuard(params: {
         matchedWhat = command.slice(0, 200);
       }
     }
-  } else if (normalizedTool.startsWith("mcp__")) {
-    // Support Pi/Codex server names normalized with underscores against hyphenated rule regexes.
-    const splitIdx = normalizedTool.indexOf("__", 5);
-    const toolCandidates = [normalizedTool];
-    if (splitIdx !== -1) {
-      const serverName = normalizedTool.slice(5, splitIdx);
-      const toolSuffix = normalizedTool.slice(splitIdx + 2);
-      const altHyphen = `mcp__${serverName.replace(/_/g, "-")}__${toolSuffix}`;
-      const altUnder = `mcp__${serverName.replace(/-/g, "_")}__${toolSuffix}`;
-      if (!toolCandidates.includes(altHyphen)) toolCandidates.push(altHyphen);
-      if (!toolCandidates.includes(altUnder)) toolCandidates.push(altUnder);
-    }
+  } else if (!isBuiltinFileOrShellTool(normalizedTool)) {
+    const toolCandidates = expandToolNameCandidates(normalizedTool);
     for (const rule of ruleset.mcp) {
       const re = compilePortableRegex(rule.tool);
       if (!re || !toolCandidates.some((cand) => re.test(cand))) continue;

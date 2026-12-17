@@ -72,11 +72,18 @@ export interface NativeGuardConfig {
   sqlAskMode?: "all" | "destructive";
 }
 
+export interface SkillsProfileConfig {
+  sources?: string[];
+  allowlist?: string[];
+}
+
 export interface PiaductProfileConfig {
   profileName: string;
   profileKind: ProfileKind;
+  hosts?: string[];
   locale?: string;
   localeDir?: string;
+  skills?: SkillsProfileConfig;
   allowedProviders?: string[];
   blockedProviders?: string[];
   router?: RouterProfileConfig;
@@ -194,6 +201,19 @@ export function loadProfileConfig(
       ...parsed,
       profileName: parsed.profileName || base.profileName,
       profileKind,
+      hosts: Array.isArray(parsed.hosts)
+        ? parsed.hosts.map((h) => String(h).trim().toLowerCase()).filter(Boolean)
+        : undefined,
+      skills: parsed.skills
+        ? {
+            sources: Array.isArray(parsed.skills.sources)
+              ? parsed.skills.sources.map((s) => expandEnvAndHome(String(s), env).value).filter(Boolean)
+              : undefined,
+            allowlist: Array.isArray(parsed.skills.allowlist)
+              ? parsed.skills.allowlist.map((a) => String(a).trim()).filter(Boolean)
+              : undefined,
+          }
+        : undefined,
       allowedProviders: Array.isArray(parsed.allowedProviders)
         ? parsed.allowedProviders
         : base.allowedProviders,

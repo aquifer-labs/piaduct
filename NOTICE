@@ -3,3 +3,7 @@ Copyright 2026 Aquifer Labs
 
 This product includes software concepts and conventions developed at
 Aquifer Labs (https://github.com/aquifer-labs).
+
+Upstream runtime host dependency (external peerDependency, MIT License):
+  Pi Coding Agent (@earendil-works/pi-coding-agent)
+  https://github.com/earendil-works/pi

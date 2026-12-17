@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
+import { collectHostScratchpadDirs } from "../lib/hosts/index.ts";
 import { resolveLocale } from "../lib/i18n.ts";
 import type { PiaductProfileConfig } from "../lib/profile-config.ts";
 import {
@@ -173,7 +174,10 @@ export function registerPiaductBudgetMeter(pi: ExtensionAPI, config: PiaductProf
   pi.on("session_start", async (_event, ctx) => {
     state.startedAtMs = Date.now();
     pruneOldSpillFiles(spillDir);
-    if (process.env.PIADUCT_SCRATCHPAD_DIR?.trim() && !process.env.ORCA_CHAT_SCRATCH_DIR?.trim()) {
+    if (
+      process.env.PIADUCT_SCRATCHPAD_DIR?.trim() &&
+      collectHostScratchpadDirs(process.env, config).length === 0
+    ) {
       pruneOldScratchEntries(process.env.PIADUCT_SCRATCHPAD_DIR.trim());
     }
     syncMeter(ctx);

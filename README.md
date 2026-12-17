@@ -2,56 +2,110 @@
 
 # Piaduct
 
-**Minimalist, transparent Pi agent harness — zero-bloat conduit between Artesian memory, corporate/personal overlays, and frontier/local LLMs.**
+**Minimalist, modular Pi agent harness — zero-bloat conduit between Artesian memory, isolated profile policies, OS-native resource/shell guardrails, and frontier/local LLMs.**
 
-Piaduct follows the hydraulic naming family of [Aquifer Labs](https://github.com/aquifer-labs):
+Piaduct builds on [Pi (`@earendil-works/pi-coding-agent`)](https://github.com/earendil-works/pi) (MIT License) without modifying Pi's core or inflating its prompt. It belongs to the [Aquifer Labs](https://github.com/aquifer-labs) ecosystem:
 
-- **Artesian** — pressurized memory & context control plane (ACC `headgate`, `aquifer`, `headrace`).
-- **Piaduct** *(Pi + Aqueduct)* — lightweight terminal harness bridging memory layers and models without HarnessTax.
-- **OpenHavn** — fleet governor, lifecycle receipts, and visual macOS Deck sitting above the runtime.
+- **Artesian** — pressurized memory & context control plane (Qdrant / `qdrant-edge`, ACC `headgate`, anchors, dreaming).
+- **Piaduct** *(Pi + Aqueduct)* — lightweight extension & profile harness for Pi.
 
-## What Piaduct Adds (Without HarnessTax)
+---
 
-Piaduct keeps Pi's `<1K`-token core prompt and 4 native tools (`read`, `write`, `edit`, `bash`), adding only modular, deterministic extensions:
+## Pi / Piaduct 101 (Zero to Working)
 
-1. **Profile Isolation (`bin/piaduct <profile>`)**: separates `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, `ARTESIAN_CONFIG`, and JSON policy overlays (`PIADUCT_PROFILE_CONFIG`) so personal and corporate contours never cross-contaminate credentials, memories, or data.
-2. **Virtual Model Router (`extensions/router.ts`, `piaduct/auto`)**: Google-first default (`gemini-4-neon` orchestrator/hard tasks, `gemini-4-hydrogen` daily driver, `gemini-3.5-flash-lite` fast triage, sticky continuations to protect prompt caches, failover/executor on `openai-codex` `gpt-6.2-sol` / `gpt-6.1-terra` / `gpt-6-luna` and local LM Studio e.g. Gemma 4 MLX; manual-only session `judge` mode on `gpt-6.3-astra`), Paid API mode (`api`), ToS-safe autonomous routing (`autonomousWakeMode` + `automationMode` + `[Routine:api]`/`[Routine:codex]`, unwrapping OpenBot XML/handoff envelopes via `unwrapOpenBotEnvelope` and routing hidden side sessions like `finish check`, `thread title`, `memory-review`, and shared channel assignments with fail-closed blocking of consumer OAuth), `[Auto] Piaduct (...)` model label disambiguation, plus `/router [google|api|hybrid|codex|judge|local [model]|triage on|off|status]` and optional fail-open local triage (`router.triageEnabled`).
-3. **Subagent Delegation (`extensions/delegate.ts`, `delegate` tool)**: spawns isolated headless Pi workers (`codex` → `gpt-6.2-sol`, `google` → `gemini-4-hydrogen`, `structured` → `gpt-6.1-terra`, `fast`/`scout` → `flash-lite`/`gpt-6-luna`, `local` → LM Studio) inheriting profile guardrails, enforcing ToS-safe provider routing on non-human turns (`PiaductTurnContext.turnSource`), capping active concurrent delegates (`maxConcurrentDelegates`, default `3`, max `5`), blocking recursion (`--exclude-tools delegate`), and never auto-dispatching `gpt-6.3-astra`.
-4. **Deterministic Guardrails (`extensions/guardrails.ts`)**: `tool_call` gates enforcing protected paths, macOS route-pinning invariants, corporate provider allowlists/blocklists (e.g., blocking consumer OAuth tiers inside corporate profiles), and external JSON deny overlays.
-5. **FreeHand Budget Meter & Spill Hygiene (`extensions/budget-meter.ts`)**: live compact status (`t`, `in`, `out`, `cache%`, `$cost`, `elapsed`), head/tail truncation of oversized `bash`/`read` outputs with full spill saved to a private `0600` file, and automatic stale `.log` spill pruning on `session_start` (`pruneOldSpillFiles`, 48h / max 200 files).
-6. **Artesian Native Pi Lifecycle (`aquifer-labs/artesian/plugins/artesian/pi`)**: memory anchor recovery, compaction checkpointing, and optional dreaming now run natively inside the Artesian Pi package (no duplicate hook in Piaduct).
-7. **Curated Engineering Skills (`extensions/pstack-roles.ts`, `scripts/sync-pstack-curated.sh`)**: syncs only 15 high-signal engineering/testing/multi-agent skills from `backnotprop/pstack` alongside native `ponytail` (`DietrichGebert/ponytail`) and filters out `~/.agents/skills/**` via `"skills": ["!~/.agents/skills/**"]` in profile `settings.json` to eliminate HarnessTax.
-8. **OpenBot Turn Compatibility (`extensions/openbot-compat.ts`)**: guards against empty final assistant turns (including emoji acknowledgements like `👍`) when running inside OpenBot (`OPENBOT_AGENT_PROCESS=1` or `openbot*` profile), adding zero overhead to terminal profiles.
+### Pi vs Piaduct — What Each Layer Owns
 
-## Quick Start
+| Layer | License | Responsibility |
+|---|---|---|
+| **[Pi](https://github.com/earendil-works/pi)** (`@earendil-works/pi-coding-agent`) | MIT | Minimal terminal coding agent, `<1K`-token core prompt, 4 native tools (`read`, `write`, `edit`, `bash`), OAuth providers, extension & virtual-model APIs. |
+| **Piaduct** | Apache-2.0 | Profile isolation (`bin/piaduct <profile>`), `piaduct/auto` ToS-safe router, bounded `delegate` tool + `/second-opinion`, in-process i18n `shell-guard` & OS-native `resource-guard`, `/quota-usage` meter, pluggable host adapters (`hosts: ["orca"]`), and unified CLI tools (`piaduct guard`, `piaduct skills`). |
+| **[Artesian](https://github.com/aquifer-labs/artesian)** (`plugins/artesian/pi`) | Apache-2.0 | Native `session_start` anchor restore, `session_before_compact` / `session_compact` checkpointing & recovery, optional background dreaming, and MCP memory tools. |
 
-```bash
-# 1. Copy an example policy outside the repo
-mkdir -p ~/.config/piaduct/profiles
-cp profiles/personal.example.json ~/.config/piaduct/profiles/personal.json
+Piaduct works **completely standalone** in any terminal (`hosts: []`) and integrates 1:1 with multi-agent hosts like **Orca** (`hosts: ["orca"]`, see [docs/ORCA-INTEGRATION.md](docs/ORCA-INTEGRATION.md)) or **OpenBot** when enabled.
 
-# 2. Configure ~/.pi/profiles/personal/settings.json with Piaduct, Artesian, and Ponytail
-# 3. Launch
-./bin/piaduct personal
-```
+### Prerequisites
 
-Inside Pi:
-- `/login google-ai-ultra` and `/login openai-codex` (one-time OAuth setup per machine/profile)
-- `/model` → pick `piaduct/auto`
-- `/router status` / `/piaduct-roles` / `/memory-anchor`
-
-## Tests & Hygiene
+- **Node.js >= 24** (runs Piaduct's `.ts` modules directly via native TypeScript stripping)
+- **Pi CLI >= 1.10.0** (`@earendil-works/pi-coding-agent`, MIT License)
+- **Artesian >= 0.5.24** *(optional, recommended for persistent memory & lossless compaction)*
 
 ```bash
-npm run ci
+npm install -g @earendil-works/pi-coding-agent
+pi --version
 ```
 
-This runs `npm test`, `npm run check:leaks`, and `npm run test:governance`.
+### 5-Minute Setup (From Scratch)
 
-## Community & Governance
+1. **Clone Piaduct** (outside any corporate workspace if you also maintain separate contours):
 
-- [CONTRIBUTING.md](CONTRIBUTING.md) — issue triage, regression evidence, `npm run ci`, and DCO sign-off (`git commit -s`)
-- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Contributor Covenant 2.1
-- [SECURITY.md](SECURITY.md) — private vulnerability reporting and security boundaries
+   ```bash
+   git clone git@github.com:aquifer-labs/piaduct.git ~/piaduct
+   ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/PHASE2-HANDOFF.md](docs/PHASE2-HANDOFF.md).
+2. **Create an external profile overlay** (never store secrets, corporate URLs, or personal paths inside this repo):
+
+   ```bash
+   mkdir -p ~/.config/piaduct/profiles ~/.pi/profiles/personal ~/.local/bin
+   cp ~/piaduct/profiles/personal.example.json ~/.config/piaduct/profiles/personal.json
+   ln -sf ~/piaduct/bin/piaduct ~/.local/bin/piaduct
+   ```
+
+3. **Create `~/.pi/profiles/personal/settings.json`**:
+
+   ```json
+   {
+     "packages": [
+       "/path/to/piaduct",
+       "/path/to/artesian"
+     ],
+     "skills": [
+       "!~/.agents/skills/**"
+     ],
+     "defaultProvider": "piaduct",
+     "defaultModel": "auto",
+     "defaultThinkingLevel": "high"
+   }
+   ```
+
+   Keeping `"!~/.agents/skills/**"` prevents Pi from loading dozens of unrelated skills into every system prompt (*HarnessTax*).
+
+4. **Launch & Sign In**:
+
+   ```bash
+   piaduct personal
+   ```
+
+   Inside Pi:
+   - `/login google-ai-ultra` and `/login openai-codex` (or configure Paid `GEMINI_API_KEY` via `0600` key file + `unset GOOGLE_GENAI_USE_VERTEXAI GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_LOCATION` for API mode)
+   - `/model` → select `piaduct/auto`
+   - `/router status` — inspect active route (`google` / `api` / `hybrid` / `orchestrator` / `codex` / `judge` / `local`)
+   - `/quota-usage` — inspect per-model tokens, cost, and cache hit rate
+   - `/resources` — inspect OS-native RAM / pressure / swap headroom
+
+---
+
+## Core Extensions & CLI Tools
+
+1. **Profile Isolation (`piaduct <profile>`)**: isolates `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, `ARTESIAN_CONFIG`, and JSON policy overlays (`~/.config/piaduct/profiles/<profile>.json`).
+2. **ToS-Safe Virtual Router (`extensions/router.ts`, `piaduct/auto`)**: keeps interactive human turns on your chosen primary provider, sticks to the active model across tool continuations to protect prompt caches, retries transient WebSocket drops once before failing over, and automatically routes non-human turns (`autonomous_wake` / `[Routine:codex]` / `[Routine:api]`) away from consumer OAuth tiers.
+3. **Bounded Subagents (`extensions/delegate.ts`)**: `delegate` tool & `/second-opinion` command with strict non-recursion (`PIADUCT_SUBAGENT=1`), configurable concurrency cap (`maxConcurrentDelegates`), explicit fail-honest `provider`/`model` overrides, and automatic host liveness reporting (`lib/hosts/`).
+4. **In-Process Shell & MCP Guard (`lib/shell-guard.ts`, `piaduct guard`)**: zero-subprocess POSIX command/SQL/git/scratchpad parser supporting `en`/`ru` locales (`lib/i18n.ts`) and external JSON rule overlays. Also exposed as `piaduct guard --harness claude|codex` so Claude Code and Codex CLI hooks share the exact same guard engine without drift.
+5. **OS-Native Resource Guard (`lib/resource-guard.ts`)**: macOS XNU `sysctl`/`vm_stat`, Linux `/proc` + PSI, and Windows memory admission without fragile shell scraping.
+6. **Skills Audit & Sync (`piaduct skills audit|sync`)**: inspect cross-harness skill bloat (`>25` skills triggers a HarnessTax warning) and sync allowlisted curated skill symlinks into Pi profiles without polluting other harnesses.
+7. **Token & Spill Hygiene (`extensions/budget-meter.ts`, `extensions/usage-tracker.ts`)**: status meter, `0600` output spilling with automatic pruning, and per-model/MCP/skill usage stats.
+
+## Attribution & License
+
+- **Piaduct** is licensed under the **Apache License 2.0** ([LICENSE](LICENSE), [NOTICE](NOTICE)).
+- **Pi** (`@earendil-works/pi-coding-agent`) is created by Mario Zechner / Earendil Works and licensed under the **MIT License** ([upstream repository](https://github.com/earendil-works/pi)). Piaduct consumes Pi purely as an external `peerDependency` and extension host.
+
+## Documentation & Community
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module boundaries, host adapters, and design invariants
+- [docs/ORCA-INTEGRATION.md](docs/ORCA-INTEGRATION.md) — native integration guide for Orca bots, approvals, Artesian compaction, and worker lifecycle
+- [CONTRIBUTING.md](CONTRIBUTING.md) — PR workflow, `npm run ci`, and DCO sign-off (`git commit -s`)
+- [SECURITY.md](SECURITY.md) — vulnerability reporting & credential boundaries
+
+```bash
+npm run ci   # unit tests + leak check + governance tests
+```

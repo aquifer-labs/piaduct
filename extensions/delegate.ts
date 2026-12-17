@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { resolveHostAdapters } from "../lib/hosts/index.ts";
 import { createTranslator, resolveLocale } from "../lib/i18n.ts";
 import { isProviderAllowed, type PiaductProfileConfig } from "../lib/profile-config.ts";
 import type { MinimalModelRegistry, PiaductTurnContext, TurnSource } from "./router.ts";
@@ -360,27 +361,26 @@ export function registerPiaductDelegate(
   );
   let activeDelegates = 0;
 
-  // Report active delegate workers to Orca's native session-liveness registry so chats aren't killed mid-delegate.
-  const ORCA_LIVENESS_KEY = Symbol.for("@agegr/pi-web/session-liveness/v1");
+  // Report active delegate workers to enabled host liveness registries (e.g. Orca) so chats aren't killed mid-delegate.
   let releaseLiveness: (() => void) | undefined;
   pi.on("session_start", async (_event, ctx) => {
-    try {
-      releaseLiveness?.();
-      releaseLiveness = undefined;
-      const reg = (globalThis as any)[ORCA_LIVENESS_KEY];
-      const sm = (ctx as any)?.sessionManager;
-      const sessionId = sm?.getSessionId?.();
-      const sessionFile = sm?.getSessionFile?.();
-      if (reg?.version === 1 && typeof reg.register === "function" && sessionId) {
-        releaseLiveness = reg.register({
-          name: `piaduct-delegate:${config.profileName}`,
-          sessionId,
-          ...(sessionFile ? { sessionFile } : {}),
-          isActive: () => activeDelegates > 0,
-        });
+    releaseLiveness?.();
+    releaseLiveness = undefined;
+    const sm = (ctx as any)?.sessionManager;
+    const sessionId = sm?.getSessionId?.();
+    const sessionFile = sm?.getSessionFile?.();
+    for (const adapter of resolveHostAdapters(config)) {
+      if (!adapter.registerLiveness) continue;
+      const releaser = adapter.registerLiveness({
+        profileName: config.profileName,
+        sessionId,
+        sessionFile,
+        isActive: () => activeDelegates > 0,
+      });
+      if (releaser) {
+        releaseLiveness = releaser;
+        break;
       }
-    } catch {
-      // Ignore outside Orca host
     }
   });
   pi.on("session_shutdown", async () => {

@@ -2,10 +2,17 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+  resolveHostAdapters,
+  unwrapOpenBotEnvelope,
+  unwrapOrcaEnvelope,
+} from "../lib/hosts/index.ts";
+import {
   isProviderAllowed,
   type PiaductProfileConfig,
   type RouterMode,
 } from "../lib/profile-config.ts";
+
+export { unwrapOpenBotEnvelope, unwrapOrcaEnvelope };
 
 export interface CandidateSpec {
   provider: string;
@@ -76,104 +83,12 @@ export function normalizeRouterMode(raw: string | undefined): RouterMode | undef
   return (VALID_MODES as readonly string[]).includes(v) ? (v as RouterMode) : undefined;
 }
 
-const ORCA_WAIT_WAKE_RE =
-  /\[Orca:\s*(?:nothing you were waiting for came within \d+ days|the deadline \S+ came before the event you were waiting for|it is \S+,\s*the time you were asked to act at)\b[^\]]*\]/i;
-const ORCA_LEADING_BATCH_WAKE_RE = /^\[Orca:\s*\d+\s+messages?\b[^\]]*\]\s*/i;
-const ORCA_FIRST_RUN_BLOCK_RE =
-  /^\[Orca:\s*you are in your first run\b[^\]]*\]\s*(?:##\s*First run[^\n]*(?:\n+- [^\n]*)+)?\s*/i;
-const ORCA_LEADING_HEADER_RE = /^\[Orca:[^\]]+\]\s*(?:<<<[\s\S]*?>>>\s*)?/i;
-const ORCA_FILE_CHANGE_BLOCK_RE =
-  /^\[Your [^\]]+ changed outside this chat[^\]]*\](?:\n+(?:Added|Removed|Changed|Updated):\n<<<[\s\S]*?>>>|\n+(?:New|Changed|Removed|Updated):[^\n]*)*\s*/i;
-const ORCA_AGENT_MAIL_ENVELOPE_RE =
-  /(?:^|\n)─{4,}\s*From:\s*\S+[^\n]*─{4,}\n[\s\S]*\n\[Agent mail\.\s*Status never wakes:/i;
-
-const ORCA_AND_GENERIC_WAKE_PATTERNS: readonly RegExp[] = [
+const GENERIC_WAKE_PATTERNS: readonly RegExp[] = [
   /^(?:─{3,}|-{3,})\s*From:\s*\S+/i,
-  /^\[Orca:\s*\d+\s+messages?\b/i,
-  /^You are working inside Orca,\s*a multi-agent IDE\.\s*You are a dispatched worker\./i,
-  /^Orca restarted\.\s*Resume the original unfinished user task\b/i,
   /^Tidy-up:\s*tidy your memory\b/i,
   /^Look around:\s*find what is waiting on your owner\b/i,
-  /^Orca:\s*you were just created\./i,
 ];
-
-const OPENBOT_WAKE_PATTERNS: readonly RegExp[] = [
-  /^Message from OpenBot teammate\b/i,
-  /^Your teammate .+ \(.+\) (?:sent you this (?:request|message)|answered your message|sent another result) through OpenBot\b/i,
-  /^Task report from OpenBot:/i,
-  /^This message comes from your own chat,\s*which started this task with openbot\.start_task\./i,
-  /^This is (?:the result of the request that you sent to an OpenBot channel|a note that you sent to your main chat with openbot\.send_message during your work in an OpenBot channel)/i,
-  /^(?:You have (?:one|a new) assignment|Your assignment continues) in (?:a|the same) shared OpenBot channel chat\b/i,
-  /^OpenBot note(?:,\s*not (?:(?:a message )?from the (?:user|teammate)|written by this (?:teammate|member))|\s+with openbot\.message_task)\b/i,
-  /^OpenBot finish check\b/i,
-  /^OpenBot thread title\b/i,
-  /^Continue this OpenBot conversation\.\n/i,
-];
-
-const OPENBOT_LEADING_TAG_RE = /^<openbot_[a-z_]+>[\s\S]*?<\/openbot_[a-z_]+>\s*/i;
-const OPENBOT_BG_WAKE_TAG_RE = /<openbot_(?:background_wake|lost_background_work)>/i;
-const OPENBOT_HIDDEN_UTILITY_RE =
-  /^(?:OpenBot (?:finish check|thread title)\b|You keep the (?:long-term memory|skills) of the agent in this profile\.)/i;
-const OPENBOT_CURRENT_MSG_SEP = "--- current message ---";
-
-const OPENBOT_ROUTINE_START_RE = /^Execute one run of an existing OpenBot routine now\./i;
-const OPENBOT_ROUTINE_MANUAL_TEST_RE = /^Run type:\s*manual Test run\b/im;
-const OPENBOT_ROUTINE_WAIT_RE = /^An event of an existing OpenBot routine continues a wait\b/i;
 const GENERIC_AUTOMATION_PREFIX_RE = /^\[(?:Routine|Automation|Scheduled run|Webhook|Cron)\b/i;
-
-function stripLeadingOpenBotTags(text: string): string {
-  let out = text.trimStart();
-  while (OPENBOT_LEADING_TAG_RE.test(out)) {
-    out = out.replace(OPENBOT_LEADING_TAG_RE, "").trimStart();
-  }
-  return out;
-}
-
-/** Strip OpenBot XML context headers and handoff transcript prefixes before turn classification. */
-export function unwrapOpenBotEnvelope(raw: string): {
-  text: string;
-  hasBackgroundWakeTag: boolean;
-} {
-  const hasBackgroundWakeTag = OPENBOT_BG_WAKE_TAG_RE.test(raw);
-  let text = stripLeadingOpenBotTags(raw);
-  const sepIdx = text.lastIndexOf(OPENBOT_CURRENT_MSG_SEP);
-  if (sepIdx !== -1) {
-    text = stripLeadingOpenBotTags(text.slice(sepIdx + OPENBOT_CURRENT_MSG_SEP.length));
-  }
-  return { text, hasBackgroundWakeTag };
-}
-
-/** Strip Orca leading context/first-run headers and detect wait/timer/batch wake markers. */
-export function unwrapOrcaEnvelope(raw: string): {
-  text: string;
-  hasOrcaWake: boolean;
-  strippedHeader: boolean;
-} {
-  let hasOrcaWake = ORCA_WAIT_WAKE_RE.test(raw) || ORCA_AGENT_MAIL_ENVELOPE_RE.test(raw);
-  let strippedHeader = false;
-  let out = raw.trimStart();
-
-  while (/^\[(?:Orca:|Your [^\]]+ changed outside this chat)/i.test(out)) {
-    if (ORCA_LEADING_BATCH_WAKE_RE.test(out)) {
-      hasOrcaWake = true;
-      strippedHeader = true;
-      out = out.replace(ORCA_LEADING_BATCH_WAKE_RE, "").trimStart();
-    } else if (ORCA_FIRST_RUN_BLOCK_RE.test(out)) {
-      strippedHeader = true;
-      out = out.replace(ORCA_FIRST_RUN_BLOCK_RE, "").trimStart();
-    } else if (ORCA_FILE_CHANGE_BLOCK_RE.test(out)) {
-      strippedHeader = true;
-      out = out.replace(ORCA_FILE_CHANGE_BLOCK_RE, "").trimStart();
-    } else if (ORCA_LEADING_HEADER_RE.test(out)) {
-      strippedHeader = true;
-      out = out.replace(ORCA_LEADING_HEADER_RE, "").trimStart();
-    } else {
-      break;
-    }
-  }
-
-  return { text: out, hasOrcaWake, strippedHeader };
-}
 
 function extractInlineDirectiveWindow(trimmed: string): string {
   const head = trimmed.slice(0, 800);
@@ -190,39 +105,42 @@ function extractInlineDirectiveWindow(trimmed: string): string {
 export function classifyTurnSource(
   prompt: string | undefined,
   env: Record<string, string | undefined> = process.env,
+  config?: Pick<PiaductProfileConfig, "hosts">,
 ): TurnSource {
-  const rawTrimmed = (prompt || "").trimStart();
-  const { text: afterOpenBot, hasBackgroundWakeTag } = rawTrimmed
-    ? unwrapOpenBotEnvelope(rawTrimmed)
-    : { text: "", hasBackgroundWakeTag: false };
-  const { text: trimmed, hasOrcaWake, strippedHeader } = afterOpenBot
-    ? unwrapOrcaEnvelope(afterOpenBot)
-    : { text: "", hasOrcaWake: false, strippedHeader: false };
+  const adapters = resolveHostAdapters(config);
+  let text = (prompt || "").trimStart();
+  const hostResults = new Map<string, ReturnType<NonNullable<(typeof adapters)[number]["unwrapPrompt"]>>>();
 
+  for (const adapter of adapters) {
+    if (!text || !adapter.unwrapPrompt) continue;
+    const unwrapped = adapter.unwrapPrompt(text);
+    hostResults.set(adapter.id, unwrapped);
+    text = unwrapped.text;
+  }
+
+  const trimmed = text.trimStart();
   if (trimmed) {
-    if (OPENBOT_HIDDEN_UTILITY_RE.test(trimmed)) return "autonomous_wake";
+    if (adapters.some((a) => a.isUtilityPrompt?.(trimmed))) {
+      return "autonomous_wake";
+    }
     const window = extractInlineDirectiveWindow(trimmed);
     if (/^\s*\[(?:Routine|Automation):api\]/im.test(window)) return "automation_api";
     if (/^\s*\[(?:Routine|Automation):codex\]/im.test(window)) return "automation_codex";
   }
 
-  if (OPENBOT_ROUTINE_START_RE.test(trimmed)) {
-    return OPENBOT_ROUTINE_MANUAL_TEST_RE.test(trimmed.slice(0, 800)) ? "human" : "automation";
+  for (const adapter of adapters) {
+    const unwrapped = hostResults.get(adapter.id) ?? { text: trimmed };
+    const classified = adapter.classifyTurn?.(prompt || "", { ...unwrapped, text: trimmed });
+    if (classified === "automation" || classified === "human") return classified;
+    if (classified === "autonomous_wake") return "autonomous_wake";
   }
-  if (OPENBOT_ROUTINE_WAIT_RE.test(trimmed)) {
-    return "automation";
-  }
+
   if (env.PIADUCT_AUTOMATION === "1" || (trimmed && GENERIC_AUTOMATION_PREFIX_RE.test(trimmed))) {
     return "automation";
   }
   if (
     env.PIADUCT_AUTONOMOUS_WAKE === "1" ||
-    hasBackgroundWakeTag ||
-    hasOrcaWake ||
-    (strippedHeader && !trimmed) ||
-    (trimmed &&
-      (ORCA_AND_GENERIC_WAKE_PATTERNS.some((re) => re.test(trimmed)) ||
-        OPENBOT_WAKE_PATTERNS.some((re) => re.test(trimmed))))
+    (trimmed && GENERIC_WAKE_PATTERNS.some((re) => re.test(trimmed)))
   ) {
     return "autonomous_wake";
   }
@@ -242,7 +160,7 @@ export function resolveTurnRouteDecision(params: {
   config: PiaductProfileConfig;
   env?: Record<string, string | undefined>;
 }): { mode: RouterMode; turnSource: TurnSource } {
-  const turnSource = classifyTurnSource(params.prompt, params.env);
+  const turnSource = classifyTurnSource(params.prompt, params.env, params.config);
   const wakeMode = normalizeRouterMode(params.config.router?.autonomousWakeMode);
   const autoMode = normalizeRouterMode(params.config.router?.automationMode) ?? wakeMode;
 

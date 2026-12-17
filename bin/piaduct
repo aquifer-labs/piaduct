@@ -4,7 +4,10 @@ set -euo pipefail
 
 if [ "$#" -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
   cat <<'EOF'
-Usage: piaduct <profile> [pi args...]
+Usage:
+  piaduct <profile> [pi args...]
+  piaduct guard [--harness claude|codex] [--profile <name>] [--locale en|ru]
+  piaduct skills <audit|sync> [options]
 
 Launches Pi with an isolated profile directory (PI_CODING_AGENT_DIR),
 session store, Piaduct profile policy, and Artesian config.
@@ -16,6 +19,27 @@ Environment overrides:
   PI_BIN                  Default: ~/.local/bin/pi or `pi` on PATH
 EOF
   exit 0
+fi
+
+CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ "$1" = "guard" ]; then
+  shift
+  NODE_EXEC="${NODE_BIN:-$(command -v node || true)}"
+  if [ -z "$NODE_EXEC" ] || [ ! -x "$NODE_EXEC" ]; then
+    echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"piaduct guard fail-closed: node binary not found"}}'
+    exit 0
+  fi
+  exec "$NODE_EXEC" "$CMD_DIR/lib/guard-cli.ts" "$@"
+fi
+
+if [ "$1" = "skills" ]; then
+  shift
+  NODE_EXEC="${NODE_BIN:-$(command -v node || true)}"
+  if [ -z "$NODE_EXEC" ] || [ ! -x "$NODE_EXEC" ]; then
+    echo "piaduct skills: node binary not found" >&2
+    exit 127
+  fi
+  exec "$NODE_EXEC" "$CMD_DIR/lib/skills-audit.ts" "$@"
 fi
 
 PROFILE="$1"

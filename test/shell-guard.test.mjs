@@ -171,6 +171,26 @@ test("shell-guard enforces git push, SQL read/write, and MCP rules including (?i
     // SQL detection ignores comments & string literals
     assert.equal(sqlHasWrite("SELECT 'DROP TABLE x' -- INSERT INTO y", ruleset), false);
     assert.equal(sqlHasWrite("DROP TABLE analytics.temp_data", ruleset), true);
+    assert.equal(
+      sqlHasWrite(
+        "SELECT currentUser(), database, name, engine FROM system.tables WHERE lower(name) LIKE '%demo%' LIMIT 50",
+        { ...ruleset, sql_ask: "destructive" },
+      ),
+      false,
+    );
+    assert.equal(sqlHasWrite("SELECT replace(name, 'a', 'b') FROM t", ruleset), false);
+    assert.equal(sqlHasWrite("SYSTEM RELOAD DICTIONARY d", ruleset), true);
+    assert.equal(sqlHasWrite("REPLACE INTO t VALUES (1)", ruleset), true);
+
+    assert.equal(
+      evaluateNativeGuard({
+        toolName: "analytics/run_query",
+        input: { query: "INSERT INTO t VALUES (1)" },
+        config: cfg,
+        ruleset,
+      }).ruleKey,
+      "analytics-write",
+    );
 
     assert.equal(
       evaluateNativeGuard({

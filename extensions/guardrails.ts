@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-agent";
+import { collectHostScratchpadDirs, resolveHostSessionId } from "../lib/hosts/index.ts";
 import { createTranslator, resolveLocale, type TranslateFn } from "../lib/i18n.ts";
 import {
   expandEnvAndHome,
@@ -403,8 +404,8 @@ export function runExternalPreToolHooks(params: {
       ? hook.args.map((a) => expandEnvAndHome(String(a), envMap).value)
       : [];
     const scratchpadDir =
-      envMap.ORCA_CHAT_SCRATCH_DIR?.trim() || envMap.PIADUCT_SCRATCHPAD_DIR?.trim() || undefined;
-    const sessionId = envMap.ORCA_SESSION_ID?.trim() || undefined;
+      collectHostScratchpadDirs(envMap)[0] || envMap.PIADUCT_SCRATCHPAD_DIR?.trim() || undefined;
+    const sessionId = resolveHostSessionId(envMap);
     const payload = JSON.stringify({
       hook_event_name: "PreToolUse",
       tool_name: hookToolName,
