@@ -3,9 +3,13 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { collectHostScratchpadDirs, resolveHostSessionId } from "./hosts/index.ts";
 import { createTranslator, type TranslateFn } from "./i18n.ts";
+import {
+  resolveDomainModules,
+  sqlHasWrite,
+  type DomainModuleId,
+} from "./modules/index.ts";
 import {
   expandEnvAndHome,
   type NativeGuardConfig,
@@ -13,8 +17,7 @@ import {
 } from "./profile-config.ts";
 import { expandToolNameCandidates, isBuiltinFileOrShellTool } from "./tool-name.ts";
 
-const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_RULES_PATH = path.resolve(MODULE_DIR, "default-guard-rules.json");
+export { sqlHasWrite };
 
 export interface BashGuardRule {
   id: string;
@@ -33,6 +36,7 @@ export interface BashGuardRule {
   push_to_branches?: string[];
   push_url_regex?: string;
   require_user?: string[];
+  readonly_users?: string[];
   sql?: boolean;
   sql_after_dashdash_with?: string;
   repo_name_any?: string[];
@@ -68,8 +72,10 @@ export interface GuardRuleset {
   tool_scripts: string[];
   launchers: string[];
   launcher_options_end: string[];
+  readonly_users?: string[] | Record<string, string[]>;
   bash: BashGuardRule[];
   mcp: McpGuardRule[];
+  activeModules?: DomainModuleId[];
 }
 
 export interface ParsedShellCommand {
@@ -173,37 +179,47 @@ function mergeById<T extends { id: string }>(baseList: readonly T[], overlayList
   return order.map((id) => byId.get(id)!);
 }
 
-/** Load built-in portable guard rules merged with any configured external rule files. */
+function normalizeUserAllowlist(
+  list: string[] | Record<string, string[]> | undefined,
+): Record<string, string[]> | undefined {
+  if (!list) return undefined;
+  if (Array.isArray(list)) {
+    const clean = list.map((u) => u.trim()).filter(Boolean);
+    return clean.length > 0 ? { "*": clean } : undefined;
+  }
+  const out: Record<string, string[]> = {};
+  for (const [k, vals] of Object.entries(list)) {
+    if (!Array.isArray(vals)) continue;
+    const clean = vals.map((u) => String(u).trim()).filter(Boolean);
+    if (clean.length > 0) out[k.trim()] = clean;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function mergeUserAllowlists(
+  a: string[] | Record<string, string[]> | undefined,
+  b: string[] | Record<string, string[]> | undefined,
+): Record<string, string[]> | undefined {
+  const na = normalizeUserAllowlist(a);
+  const nb = normalizeUserAllowlist(b);
+  if (!na) return nb;
+  if (!nb) return na;
+  const merged: Record<string, string[]> = { ...na };
+  for (const [cmd, users] of Object.entries(nb)) {
+    merged[cmd] = Array.from(new Set([...(merged[cmd] || []), ...users]));
+  }
+  return merged;
+}
+
+/** Compose active domain modules (`core`, `software-engineering`, `data-engineering`) with external rule overlays. */
 export function loadGuardRuleset(
   rulesFiles: readonly string[] | undefined,
   env: Record<string, string | undefined> = process.env,
   nativeCfg?: NativeGuardConfig,
+  requestedModules?: readonly DomainModuleId[],
 ): { ruleset: GuardRuleset; warnings: string[] } {
   const warnings: string[] = [];
-  let base: GuardRuleset;
-  try {
-    base = JSON.parse(fs.readFileSync(DEFAULT_RULES_PATH, "utf8")) as GuardRuleset;
-  } catch (err) {
-    throw new Error(
-      `Cannot read built-in guard rules: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-
-  let current: GuardRuleset = {
-    decision: base.decision || "ask",
-    unknown_sql_decision: base.unknown_sql_decision || "deny",
-    sql_ask: base.sql_ask || "all",
-    global_value_options: { ...(base.global_value_options || {}) },
-    help_commands: [...(base.help_commands || [])],
-    scratchpad_globs: [...(base.scratchpad_globs || [])],
-    sql_read_statements: [...(base.sql_read_statements || [])],
-    sql_safe_statements: [...(base.sql_safe_statements || [])],
-    tool_scripts: [...(base.tool_scripts || [])],
-    launchers: [...(base.launchers || [])],
-    launcher_options_end: [...(base.launcher_options_end || [])],
-    bash: [...(base.bash || [])],
-    mcp: [...(base.mcp || [])],
-  };
+  const parsedOverlays: Array<{ path: string; data: Partial<GuardRuleset> }> = [];
 
   for (const rawFile of rulesFiles || []) {
     const { value: resolved, missingVars } = expandEnvAndHome(rawFile, env);
@@ -212,40 +228,7 @@ export function loadGuardRuleset(
     }
     try {
       const overlay = JSON.parse(fs.readFileSync(resolved, "utf8")) as Partial<GuardRuleset>;
-      if (overlay.decision === "ask" || overlay.decision === "deny") {
-        current.decision = overlay.decision;
-      }
-      if (overlay.unknown_sql_decision === "ask" || overlay.unknown_sql_decision === "deny") {
-        current.unknown_sql_decision = overlay.unknown_sql_decision;
-      }
-      if (overlay.sql_ask === "all" || overlay.sql_ask === "destructive") {
-        current.sql_ask = overlay.sql_ask;
-      }
-      if (overlay.global_value_options && typeof overlay.global_value_options === "object") {
-        current.global_value_options = {
-          ...current.global_value_options,
-          ...overlay.global_value_options,
-        };
-      }
-      for (const arrKey of [
-        "help_commands",
-        "scratchpad_globs",
-        "sql_read_statements",
-        "sql_safe_statements",
-        "tool_scripts",
-        "launchers",
-        "launcher_options_end",
-      ] as const) {
-        if (Array.isArray(overlay[arrKey])) {
-          current[arrKey] = Array.from(new Set([...current[arrKey], ...(overlay[arrKey] as string[])]));
-        }
-      }
-      if (Array.isArray(overlay.bash)) {
-        current.bash = mergeById(current.bash, overlay.bash);
-      }
-      if (Array.isArray(overlay.mcp)) {
-        current.mcp = mergeById(current.mcp, overlay.mcp);
-      }
+      parsedOverlays.push({ path: resolved, data: overlay });
     } catch (err) {
       warnings.push(
         `Invalid guard rules overlay ${resolved}: ${err instanceof Error ? err.message : String(err)}`,
@@ -253,6 +236,86 @@ export function loadGuardRuleset(
     }
   }
 
+  const autoIncludeDE = parsedOverlays.some(
+    ({ data }) =>
+      Boolean(data.bash?.some((r) => r?.sql)) || Boolean(data.mcp?.some((r) => r?.sql_field)),
+  );
+  const modules = resolveDomainModules(requestedModules, autoIncludeDE);
+
+  const globalOpts: Record<string, string[]> = {};
+  const scratchpadGlobs: string[] = [];
+  const sqlReadStatements: string[] = [];
+  const sqlSafeStatements: string[] = [];
+  let baseBash: BashGuardRule[] = [];
+
+  for (const mod of modules) {
+    if (mod.globalValueOptions) Object.assign(globalOpts, mod.globalValueOptions);
+    if (mod.scratchpadGlobs) scratchpadGlobs.push(...mod.scratchpadGlobs);
+    if (mod.sqlReadStatements) sqlReadStatements.push(...mod.sqlReadStatements);
+    if (mod.sqlSafeStatements) sqlSafeStatements.push(...mod.sqlSafeStatements);
+    if (mod.bashRules) baseBash = mergeById(baseBash, mod.bashRules);
+  }
+
+  const current: GuardRuleset = {
+    decision: "ask",
+    unknown_sql_decision: "deny",
+    sql_ask: "all",
+    global_value_options: globalOpts,
+    help_commands: [],
+    scratchpad_globs: Array.from(new Set(scratchpadGlobs)),
+    sql_read_statements: Array.from(new Set(sqlReadStatements)),
+    sql_safe_statements: Array.from(new Set(sqlSafeStatements)),
+    tool_scripts: [],
+    launchers: [],
+    launcher_options_end: [],
+    readonly_users: normalizeUserAllowlist(nativeCfg?.readonlyUsers),
+    bash: baseBash,
+    mcp: [],
+    activeModules: modules.map((m) => m.id),
+  };
+
+  for (const { data: overlay } of parsedOverlays) {
+    if (overlay.decision === "ask" || overlay.decision === "deny") {
+      current.decision = overlay.decision;
+    }
+    if (overlay.unknown_sql_decision === "ask" || overlay.unknown_sql_decision === "deny") {
+      current.unknown_sql_decision = overlay.unknown_sql_decision;
+    }
+    if (overlay.sql_ask === "all" || overlay.sql_ask === "destructive") {
+      current.sql_ask = overlay.sql_ask;
+    }
+    if (overlay.global_value_options && typeof overlay.global_value_options === "object") {
+      current.global_value_options = {
+        ...current.global_value_options,
+        ...overlay.global_value_options,
+      };
+    }
+    for (const arrKey of [
+      "help_commands",
+      "scratchpad_globs",
+      "sql_read_statements",
+      "sql_safe_statements",
+      "tool_scripts",
+      "launchers",
+      "launcher_options_end",
+    ] as const) {
+      if (Array.isArray(overlay[arrKey])) {
+        current[arrKey] = Array.from(new Set([...current[arrKey], ...(overlay[arrKey] as string[])]));
+      }
+    }
+    if (overlay.readonly_users) {
+      current.readonly_users = mergeUserAllowlists(current.readonly_users, overlay.readonly_users);
+    }
+    if (Array.isArray(overlay.bash)) {
+      current.bash = mergeById(current.bash, overlay.bash);
+    }
+    if (Array.isArray(overlay.mcp)) {
+      current.mcp = mergeById(current.mcp, overlay.mcp);
+    }
+  }
+  if (nativeCfg?.readonlyUsers) {
+    current.readonly_users = mergeUserAllowlists(current.readonly_users, nativeCfg.readonlyUsers);
+  }
   if (nativeCfg?.unknownSqlDecision) {
     current.unknown_sql_decision = nativeCfg.unknownSqlDecision;
   }
@@ -796,61 +859,6 @@ function isPathOutsideScratchpad(
   return !roots.some((root) => real === root || real.startsWith(`${root}${path.sep}`));
 }
 
-const SQL_COMMENTS_AND_STRINGS_RE =
-  /(--[^\n]*|\/\*[\s\S]*?\*\/)|'(?:\\.|''|[^'\\])*'|"(?:\\.|""|[^"\\])*"/g;
-const SQL_WRITE_RE =
-  /\b(?:insert|update|delete|drop|alter|truncate|create|merge|grant|revoke|optimize|attach|detach|rename|kill)\b|\breplace\s+(?:into|table|partition)\b/i;
-const SQL_DESTRUCTIVE_RE =
-  /\b(?:drop|truncate|delete|alter|detach|kill)\b/i;
-const SQL_OVERWRITE_RE = /\b(?:overwrite)\b|\breplace\s+(?:into|table|partition)\b/i;
-
-/** Detect mutating SQL statements statically; ignores comments, string literals, and read-only queries. */
-export function sqlHasWrite(sql: string, ruleset: Pick<GuardRuleset, "sql_read_statements" | "sql_safe_statements" | "sql_ask">): boolean {
-  const stripped = sql
-    .replace(SQL_COMMENTS_AND_STRINGS_RE, (_m, isComment) => (isComment ? " " : "''"))
-    .replace(/\s+/g, " ");
-  const reads = new Set((ruleset.sql_read_statements || []).map((s) => s.toUpperCase()));
-  const safe = new Set((ruleset.sql_safe_statements || []).map((s) => s.toUpperCase()));
-  const lenient = ruleset.sql_ask === "destructive";
-  const tempTables = new Set<string>();
-
-  for (const rawStmt of stripped.split(";")) {
-    const stmt = rawStmt.trim();
-    if (!stmt || safe.has(stmt.toUpperCase()) || /^insert\s+(?:into|overwrite)\s+@/i.test(stmt)) {
-      continue;
-    }
-
-    const madeTemp = /^create\s+temporary\s+table\s+(?:if\s+not\s+exists\s+)?([A-Za-z_]\w*)(?!\s*\.)/i.exec(stmt);
-    const fillTemp = /^insert\s+into\s+([A-Za-z_]\w*)(?!\s*\.)/i.exec(stmt);
-    const dropTemp = /^drop\s+temporary\s+table\s+(?:if\s+exists\s+)?([A-Za-z_]\w*)(?:\s+sync|\s+no\s+delay)?$/i.exec(stmt);
-    const engines = [...stmt.matchAll(/\bengine\s*=?\s*([A-Za-z_]\w*)/gi)].map((m) => m[1].toLowerCase());
-    if (madeTemp && engines.every((e) => e === "memory")) {
-      tempTables.add(madeTemp[1]);
-      continue;
-    }
-    if (fillTemp && tempTables.has(fillTemp[1])) continue;
-    if (dropTemp && tempTables.has(dropTemp[1])) {
-      tempTables.delete(dropTemp[1]);
-      continue;
-    }
-
-    const headMatch = /^[\s(]*([A-Za-z$][A-Za-z0-9_$]*)/.exec(stmt);
-    const headWord = headMatch ? headMatch[1].toUpperCase() : "";
-    if (["EXPLAIN", "SHOW", "DESCRIBE", "DESC", "EXISTS"].includes(headWord)) {
-      continue;
-    }
-
-    const hasWriteKeyword = lenient
-      ? SQL_DESTRUCTIVE_RE.test(stmt) || (SQL_OVERWRITE_RE.test(stmt) && /\binsert\s+into\s+(?!@)/i.test(stmt))
-      : SQL_WRITE_RE.test(stmt);
-
-    if ((headWord && !headWord.startsWith("$") && !reads.has(headWord)) || hasWriteKeyword) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function collectSqlTexts(
   rule: BashGuardRule,
   cmd: ParsedShellCommand,
@@ -859,6 +867,7 @@ function collectSqlTexts(
   vars: ReadonlyMap<string, string>,
   cwd: string,
   env: Record<string, string | undefined>,
+  ruleset?: GuardRuleset,
 ): { texts: string[]; unknown: boolean } {
   const words = cmd.words;
   const found: string[] = [];
@@ -880,7 +889,7 @@ function collectSqlTexts(
       const exp = /^\$\{?\w+\}?$|^\$\(.*\)$/s.test(val) ? expandShellVars(val, vars, env) : val;
       if (exp === null) unknown = true;
       else found.push(exp);
-    } else if (w === "--queries-file" && i + 1 < words.length || w.startsWith("--queries-file=")) {
+    } else if ((w === "--queries-file" && i + 1 < words.length) || w.startsWith("--queries-file=")) {
       const rawPath = w.includes("=") ? w.slice(w.indexOf("=") + 1) : words[i + 1];
       const exp = expandShellVars(rawPath, vars, env);
       if (!exp) {
@@ -896,22 +905,17 @@ function collectSqlTexts(
   }
 
   const head = path.posix.basename(words[headIdx]);
-  if (head === "yt" && (pos[0] === "start-query" || pos[0] === "query")) {
-    const engines = new Set(["yql", "ql", "chyt", "spyt", "sql"]);
-    const dashIdx = words.indexOf("--", headIdx + 1);
-    const tail = dashIdx !== -1 ? words.slice(dashIdx + 1) : [];
-    const named = [...pos, ...tail];
-    const engineIdx = named.findIndex((w, idx) => idx > 0 && engines.has(w));
-    const qArg = engineIdx !== -1 ? named[engineIdx + 1] : named[2];
-    if (qArg) {
-      if (/^\$\{?\w+\}?$|^\$\(.*\)$/s.test(qArg)) {
-        const exp = expandShellVars(qArg, vars, env);
-        if (exp === null) unknown = true;
-        else found.push(exp);
-      } else {
-        found.push(qArg);
-      }
-    }
+  for (const mod of resolveDomainModules(ruleset?.activeModules, true)) {
+    if (!mod.extractSqlTexts) continue;
+    const extracted = mod.extractSqlTexts({
+      head,
+      cmd,
+      headIdx,
+      pos,
+      expandVar: (raw) => expandShellVars(raw, vars, env),
+    });
+    found.push(...extracted.texts);
+    if (extracted.unknown) unknown = true;
   }
 
   if (rule.sql_after_dashdash_with && words.includes(rule.sql_after_dashdash_with) && words.includes("--")) {
@@ -1030,6 +1034,38 @@ function inspectGitPush(
   return { dests, specs, tags, url, repo: repoDir };
 }
 
+function extractUserFlagValue(afterHead: readonly string[], values: Readonly<Record<string, string>>): string | undefined {
+  if (values["-u"] !== undefined) return values["-u"];
+  if (values["--user"] !== undefined) return values["--user"];
+  for (let idx = 0; idx < afterHead.length; idx += 1) {
+    const w = afterHead[idx];
+    if (w === "--") break;
+    if ((w === "-u" || w === "--user") && idx + 1 < afterHead.length) {
+      return afterHead[idx + 1];
+    }
+    if (w.startsWith("--user=")) return w.slice("--user=".length);
+    if (w.startsWith("-u=")) return w.slice("-u=".length);
+  }
+  return undefined;
+}
+
+function isReadonlyAccount(
+  head: string,
+  userVal: string | undefined,
+  rule: BashGuardRule,
+  ruleset: GuardRuleset,
+  nativeCfg?: NativeGuardConfig,
+): boolean {
+  if (!userVal) return false;
+  if (rule.readonly_users?.includes(userVal)) return true;
+  const checkMap = (map: string[] | Record<string, string[]> | undefined): boolean => {
+    if (!map) return false;
+    if (Array.isArray(map)) return map.includes(userVal);
+    return Boolean(map[head]?.includes(userVal) || map["*"]?.includes(userVal));
+  };
+  return checkMap(ruleset.readonly_users) || checkMap(nativeCfg?.readonlyUsers);
+}
+
 function matchesBashRule(
   rule: BashGuardRule,
   cmd: ParsedShellCommand,
@@ -1039,6 +1075,7 @@ function matchesBashRule(
   roots: readonly string[],
   cwd: string,
   env: Record<string, string | undefined>,
+  nativeCfg?: NativeGuardConfig,
 ): "match" | "unknown_sql" | false {
   const words = cmd.words;
   if (rule.launcher) {
@@ -1074,26 +1111,8 @@ function matchesBashRule(
     const checkArgs = push ? push.specs : pos.length > 1 ? pos.slice(1) : pos;
     if (!checkArgs.some((p) => rule.arg_prefix_any!.some((pref) => p.startsWith(pref)))) return false;
   }
+  const userVal = extractUserFlagValue(afterHead, values);
   if (rule.require_user) {
-    let userVal = values["-u"] ?? values["--user"];
-    if (userVal === undefined) {
-      for (let idx = 0; idx < afterHead.length; idx += 1) {
-        const w = afterHead[idx];
-        if (w === "--") break;
-        if ((w === "-u" || w === "--user") && idx + 1 < afterHead.length) {
-          userVal = afterHead[idx + 1];
-          break;
-        }
-        if (w.startsWith("--user=")) {
-          userVal = w.slice("--user=".length);
-          break;
-        }
-        if (w.startsWith("-u=")) {
-          userVal = w.slice("-u=".length);
-          break;
-        }
-      }
-    }
     if (userVal && rule.require_user.includes(userVal)) return false;
   }
   if (rule.option_values_any) {
@@ -1138,7 +1157,10 @@ function matchesBashRule(
   }
 
   if (rule.sql) {
-    const { texts, unknown } = collectSqlTexts(rule, cmd, headIdx, pos, vars, cwd, env);
+    if (isReadonlyAccount(head, userVal, rule, ruleset, nativeCfg)) {
+      return false;
+    }
+    const { texts, unknown } = collectSqlTexts(rule, cmd, headIdx, pos, vars, cwd, env, ruleset);
     if (!texts.some((t) => sqlHasWrite(t, ruleset))) {
       return unknown ? "unknown_sql" : false;
     }
@@ -1269,7 +1291,7 @@ export function evaluateNativeGuard(params: {
       }
 
       for (const rule of ruleset.bash) {
-        const hit = matchesBashRule(rule, cmd, headIdx, ruleset, vars, roots, cwd, env);
+        const hit = matchesBashRule(rule, cmd, headIdx, ruleset, vars, roots, cwd, env, nativeCfg);
         if (hit) {
           matchedId = rule.id;
           matchedWhy = formatRuleReason(rule.id, rule.why, t);

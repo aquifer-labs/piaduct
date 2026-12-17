@@ -62,6 +62,9 @@ export function registerPiaductPstackRoles(
   pi: ExtensionAPI,
   config: PiaductProfileConfig,
 ): void {
+  if (Array.isArray(config.modules) && !config.modules.includes("software-engineering")) {
+    return;
+  }
   pi.registerCommand("piaduct-roles", {
     description: "Show Piaduct model-to-role mapping and curated pstack skill subset",
     async handler(_args, ctx) {

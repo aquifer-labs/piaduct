@@ -13,6 +13,7 @@ Create an external profile overlay (e.g. `~/.config/piaduct/profiles/my-orca.jso
   "profileName": "my-orca",
   "profileKind": "personal",
   "hosts": ["orca"],
+  "modules": ["core", "software-engineering", "data-engineering"],
   "locale": "en",
   "allowedProviders": ["google-ai-ultra", "google", "openai-codex", "lmstudio"],
   "router": {
@@ -33,6 +34,9 @@ Create an external profile overlay (e.g. `~/.config/piaduct/profiles/my-orca.jso
   "nativeGuard": {
     "enabled": true,
     "askBehavior": "select",
+    "readonlyUsers": {
+      "clickhouse-client": ["readonly_user"]
+    },
     "onceOnlyPatterns": ["git-push-dev-branch", "git-push-existing"],
     "rulesFiles": ["~/.config/piaduct/rules/local-rules.json"]
   },

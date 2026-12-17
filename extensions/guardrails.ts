@@ -301,7 +301,7 @@ export interface ExternalHookVerdict {
   ruleKey?: string;
 }
 
-/** Extract stable guard rule key from PreToolUse hook reason (e.g. `Rule jira-write:` or `Правило jira-write:`). */
+/** Extract stable guard rule key from PreToolUse hook reason (e.g. `Rule tracker-write:` or `Правило tracker-write:`). */
 export function extractGuardRuleKey(reason: string, fallbackTool: string): string {
   const m = /(?:^|[\s.;])(?:Rule|Правило)\s+([A-Za-z0-9_.-]+)\s*:/i.exec(reason);
   if (m && m[1]) return m[1];
@@ -495,7 +495,12 @@ export function registerPiaductGuardrails(
   const effectiveCfg: PiaductProfileConfig = { ...config, locale };
   const { rules, warnings } = loadDenyOverlays(effectiveCfg.denyOverlayFiles);
   const nativeLoaded = effectiveCfg.nativeGuard?.enabled
-    ? loadGuardRuleset(effectiveCfg.nativeGuard.rulesFiles, process.env, effectiveCfg.nativeGuard)
+    ? loadGuardRuleset(
+        effectiveCfg.nativeGuard.rulesFiles,
+        process.env,
+        effectiveCfg.nativeGuard,
+        effectiveCfg.modules,
+      )
     : undefined;
   const allWarnings = [...warnings, ...(nativeLoaded?.warnings || [])];
   let warnedOnce = false;

@@ -182,6 +182,43 @@ test("shell-guard enforces git push, SQL read/write, and MCP rules including (?i
     assert.equal(sqlHasWrite("SYSTEM RELOAD DICTIONARY d", ruleset), true);
     assert.equal(sqlHasWrite("REPLACE INTO t VALUES (1)", ruleset), true);
 
+    // readonlyUsers allows read-only DB accounts to skip sql write/unknown checks while preserving require_user and general guards
+    const roCfg = {
+      ...cfg,
+      modules: ["core", "data-engineering"],
+      nativeGuard: { enabled: true, readonlyUsers: { dbcli: ["ro_agent"] } },
+    };
+    const { ruleset: roRuleset } = loadGuardRuleset([overlayFile], process.env, roCfg.nativeGuard, roCfg.modules);
+    roRuleset.bash.push({ id: "db-sql", command: ["dbcli"], sql: true, why: "SQL write" });
+    assert.equal(
+      evaluateNativeGuard({
+        toolName: "bash",
+        input: { command: "dbcli dev --user ro_agent --queries-file /tmp/does-not-exist.sql" },
+        config: roCfg,
+        ruleset: roRuleset,
+      }).action,
+      "allow",
+    );
+    assert.equal(
+      evaluateNativeGuard({
+        toolName: "bash",
+        input: { command: "dbcli dev --user admin --query 'INSERT INTO t VALUES (1)'" },
+        config: roCfg,
+        ruleset: roRuleset,
+      }).ruleKey,
+      "db-sql",
+    );
+    // Security invariant: readonlyUsers never bypasses require_user or non-SQL destructive rules
+    assert.equal(
+      evaluateNativeGuard({
+        toolName: "bash",
+        input: { command: "dbcli prod --user ro_agent --query 'SELECT 1'" },
+        config: roCfg,
+        ruleset: roRuleset,
+      }).ruleKey,
+      "db-prod-user",
+    );
+
     assert.equal(
       evaluateNativeGuard({
         toolName: "analytics/run_query",

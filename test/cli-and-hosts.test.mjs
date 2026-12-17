@@ -8,7 +8,9 @@ import test from "node:test";
 import { classifyTurnSource } from "../extensions/router.ts";
 import { evaluateExternalHookPayload } from "../lib/guard-cli.ts";
 import { collectHostScratchpadDirs, resolveHostAdapters } from "../lib/hosts/index.ts";
+import { getActivePlatform } from "../lib/platform/index.ts";
 import { defaultProfileConfig } from "../lib/profile-config.ts";
+import { loadGuardRuleset } from "../lib/shell-guard.ts";
 import { auditHarnessSkills, formatSkillsAuditReport, syncProfileSkills } from "../lib/skills-audit.ts";
 import { expandToolNameCandidates, isBuiltinFileOrShellTool, parseExternalToolName } from "../lib/tool-name.ts";
 
@@ -101,4 +103,23 @@ test("skills-audit inventories harnesses and syncProfileSkills symlinks allowlis
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("domain modules compose core, software-engineering, and data-engineering independently per active OS", () => {
+  const expectedOs = process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "win32" : "linux";
+  assert.equal(getActivePlatform().id, expectedOs);
+
+  const coreOnly = loadGuardRuleset([], process.env, undefined, ["core"]).ruleset;
+  assert.deepEqual(coreOnly.activeModules, ["core"]);
+  assert.ok(coreOnly.bash.some((r) => r.id === "rm-recursive"));
+  assert.equal(coreOnly.bash.some((r) => r.id === "git-push-main"), false);
+  assert.equal(coreOnly.bash.some((r) => r.id === "clickhouse-client-write-sql"), false);
+
+  const seOnly = loadGuardRuleset([], process.env, undefined, ["core", "software-engineering"]).ruleset;
+  assert.ok(seOnly.bash.some((r) => r.id === "git-push-main"));
+  assert.equal(seOnly.bash.some((r) => r.id === "clickhouse-client-write-sql"), false);
+
+  const deOnly = loadGuardRuleset([], process.env, undefined, ["core", "data-engineering"]).ruleset;
+  assert.equal(deOnly.bash.some((r) => r.id === "git-push-main"), false);
+  assert.ok(deOnly.bash.some((r) => r.id === "clickhouse-client-write-sql"));
 });

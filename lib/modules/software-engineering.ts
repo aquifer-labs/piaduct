@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import type { DomainModule } from "./types.ts";
+
+/** Software engineering workflow guards (Git, Kubernetes, GitHub CLI). */
+export const softwareEngineeringModule: DomainModule = {
+  id: "software-engineering",
+  description: "Git history/branch protection, Kubernetes mutations, and public/destructive GitHub CLI guards",
+  globalValueOptions: {
+    git: ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"],
+    kubectl: ["-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user", "-s", "--server"],
+    gh: ["--repo", "--visibility", "-R"],
+  },
+  bashRules: [
+    {
+      id: "git-push-force",
+      command: ["git"],
+      sub: ["push"],
+      flags_any: ["-f", "--force", "--force-with-lease", "--force-if-includes", "--mirror", "--prune"],
+      why: "git push that rewrites history",
+    },
+    {
+      id: "git-push-force-refspec",
+      command: ["git"],
+      sub: ["push"],
+      arg_prefix_any: ["+"],
+      why: "git push +refspec rewrites history",
+    },
+    {
+      id: "git-push-delete",
+      command: ["git"],
+      sub: ["push"],
+      flags_any: ["-d", "--delete"],
+      why: "deletes remote git branch or tag",
+    },
+    {
+      id: "git-push-delete-refspec",
+      command: ["git"],
+      sub: ["push"],
+      arg_prefix_any: [":"],
+      why: "deletes remote git ref via :refspec",
+    },
+    {
+      id: "git-push-main",
+      command: ["git"],
+      sub: ["push"],
+      push_to_branches: ["main", "master"],
+      why: "pushes directly to protected main/master branch",
+    },
+    {
+      id: "git-push-tags",
+      command: ["git"],
+      sub: ["push"],
+      push_tags: true,
+      why: "pushes git tags to remote",
+    },
+    {
+      id: "git-reset-hard",
+      command: ["git"],
+      sub: ["reset"],
+      flags_any: ["--hard"],
+      why: "discards uncommitted working tree changes",
+    },
+    {
+      id: "git-branch-delete",
+      command: ["git"],
+      sub: ["branch"],
+      flags_any: ["-D"],
+      why: "force-deletes local git branch",
+    },
+    {
+      id: "git-tag-delete",
+      command: ["git"],
+      sub: ["tag"],
+      flags_any: ["-d", "--delete"],
+      why: "deletes git tag",
+    },
+    {
+      id: "git-clean-force",
+      command: ["git"],
+      sub: ["clean"],
+      flags_any: ["-f", "--force"],
+      why: "removes untracked files permanently",
+    },
+    {
+      id: "git-stash-drop",
+      command: ["git"],
+      sub: ["stash"],
+      sub2: ["drop", "clear"],
+      why: "drops git stash permanently",
+    },
+    {
+      id: "git-history-prune",
+      command: ["git"],
+      sub: ["gc", "filter-branch", "filter-repo"],
+      why: "rewrites or prunes git repository objects",
+    },
+    {
+      id: "kubectl-change",
+      command: ["kubectl"],
+      sub: ["delete", "apply", "patch", "replace", "scale", "rollout", "exec", "edit", "cordon", "drain"],
+      why: "mutates Kubernetes cluster resources",
+    },
+    {
+      id: "gh-delete",
+      command: ["gh"],
+      sub: ["repo", "release", "secret", "variable"],
+      sub2: ["delete"],
+      why: "deletes GitHub repository, release, or secret",
+    },
+    {
+      id: "gh-repo-public",
+      command: ["gh"],
+      sub: ["repo"],
+      sub2: ["create", "fork"],
+      flags_any: ["--public"],
+      why: "creates a public GitHub repository",
+    },
+    {
+      id: "gh-repo-visibility-public",
+      command: ["gh"],
+      sub: ["repo"],
+      sub2: ["edit"],
+      option_values_any: { "--visibility": ["public"] },
+      why: "changes GitHub repository visibility to public",
+    },
+    {
+      id: "gh-gist-create",
+      command: ["gh"],
+      sub: ["gist"],
+      sub2: ["create"],
+      flags_any: ["--public"],
+      why: "creates a public GitHub gist",
+    },
+    {
+      id: "gh-release-create",
+      command: ["gh"],
+      sub: ["release"],
+      sub2: ["create"],
+      why: "publishes a GitHub release",
+    },
+  ],
+};

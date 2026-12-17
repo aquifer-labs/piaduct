@@ -2,13 +2,13 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
+import { parseDarwinMemoryStats } from "../lib/platform/darwin.ts";
+import { parseLinuxMemoryStats } from "../lib/platform/linux.ts";
 import {
   computeAgentTreeRss,
   evaluateResourceAdmission,
   formatResourceReport,
   GIB,
-  parseDarwinMemoryStats,
-  parseLinuxMemoryStats,
 } from "../lib/resource-guard.ts";
 
 const SAMPLE_VM_STAT = `Mach Virtual Memory Statistics: (page size of 16384 bytes)

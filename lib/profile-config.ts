@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { DomainModuleId } from "./modules/types.ts";
 
 export type ProfileKind = "personal" | "corporate";
 export type RouterMode =
@@ -70,6 +71,7 @@ export interface NativeGuardConfig {
   onceOnlyPatterns?: string[];
   unknownSqlDecision?: "ask" | "deny";
   sqlAskMode?: "all" | "destructive";
+  readonlyUsers?: string[] | Record<string, string[]>;
 }
 
 export interface SkillsProfileConfig {
@@ -81,6 +83,7 @@ export interface PiaductProfileConfig {
   profileName: string;
   profileKind: ProfileKind;
   hosts?: string[];
+  modules?: DomainModuleId[];
   locale?: string;
   localeDir?: string;
   skills?: SkillsProfileConfig;
@@ -204,6 +207,9 @@ export function loadProfileConfig(
       hosts: Array.isArray(parsed.hosts)
         ? parsed.hosts.map((h) => String(h).trim().toLowerCase()).filter(Boolean)
         : undefined,
+      modules: Array.isArray(parsed.modules)
+        ? (parsed.modules.map((m) => String(m).trim().toLowerCase()).filter(Boolean) as DomainModuleId[])
+        : undefined,
       skills: parsed.skills
         ? {
             sources: Array.isArray(parsed.skills.sources)
@@ -237,6 +243,16 @@ export function loadProfileConfig(
                   .map((p) => expandEnvAndHome(String(p), env).value)
                   .filter(Boolean)
               : undefined,
+            readonlyUsers: Array.isArray(parsed.nativeGuard.readonlyUsers)
+              ? parsed.nativeGuard.readonlyUsers.map((u) => String(u).trim()).filter(Boolean)
+              : parsed.nativeGuard.readonlyUsers && typeof parsed.nativeGuard.readonlyUsers === "object"
+                ? Object.fromEntries(
+                    Object.entries(parsed.nativeGuard.readonlyUsers).map(([cmd, users]) => [
+                      cmd.trim(),
+                      Array.isArray(users) ? users.map((u) => String(u).trim()).filter(Boolean) : [],
+                    ]),
+                  )
+                : undefined,
           }
         : base.nativeGuard,
       locale: typeof parsed.locale === "string" ? parsed.locale : base.locale,

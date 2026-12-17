@@ -94,7 +94,12 @@ export function evaluateExternalHookPayload(params: {
     baseEnv.ORCA_SESSION_ID = payload.session_id.trim();
   }
 
-  const { ruleset } = loadGuardRuleset(params.config.nativeGuard?.rulesFiles || [], params.config.nativeGuard);
+  const { ruleset } = loadGuardRuleset(
+    params.config.nativeGuard?.rulesFiles || [],
+    baseEnv,
+    params.config.nativeGuard,
+    params.config.modules,
+  );
   const verdict = evaluateNativeGuard({
     toolName: payload.tool_name,
     input: payload.tool_input && typeof payload.tool_input === "object" ? payload.tool_input : {},
