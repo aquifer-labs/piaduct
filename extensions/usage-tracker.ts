@@ -273,8 +273,13 @@ export function formatUsageAuditReport(params: {
     .slice(0, 6)
     .map(([k, v]) => `${k} (${v.calls})`);
 
+  const lookupMcpEntry = (name: string): McpServerUsageEntry | undefined =>
+    params.store.mcpServers[name] ??
+    params.store.mcpServers[name.replace(/-/g, "_")] ??
+    params.store.mcpServers[name.replace(/_/g, "-")];
+
   const staleSkills = params.installedSkills.filter((name) => isStale(params.store.skills[name]));
-  const staleMcps = params.configuredMcpServers.filter((name) => isStale(params.store.mcpServers[name]));
+  const staleMcps = params.configuredMcpServers.filter((name) => isStale(lookupMcpEntry(name)));
 
   const repeatedCmds = Object.entries(params.store.commandPatterns)
     .filter(([, v]) => v.calls >= 5)

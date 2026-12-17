@@ -78,7 +78,7 @@ test("registerPiaductUsageTracker persists on agent_end without adding prompt gu
   fs.mkdirSync(path.join(agentDir, "skills", "stale-one"), { recursive: true });
   fs.writeFileSync(
     path.join(agentDir, "mcp.json"),
-    JSON.stringify({ mcpServers: { tracker: {}, unused_srv: {} } }),
+    JSON.stringify({ mcpServers: { "my-tracker": {}, unused_srv: {} } }),
   );
 
   const prevUsageFile = process.env.PIADUCT_USAGE_FILE;
@@ -110,7 +110,7 @@ test("registerPiaductUsageTracker persists on agent_end without adding prompt gu
 
     await handlers.get("tool_call")({
       toolCallId: "tc-1",
-      toolName: "mcp__tracker__get_issue",
+      toolName: "mcp__my_tracker__get_issue",
       input: { id: 1 },
     });
     await handlers.get("tool_call")({
@@ -128,7 +128,7 @@ test("registerPiaductUsageTracker persists on agent_end without adding prompt gu
 
     const saved = JSON.parse(fs.readFileSync(usageFile, "utf8"));
     assert.equal(saved.skills.handoff.calls, 1);
-    assert.equal(saved.mcpServers.tracker.calls, 1);
+    assert.equal(saved.mcpServers.my_tracker.calls, 1);
     assert.equal(saved.commandPatterns["git status"].calls, 1);
 
     const notes = [];
