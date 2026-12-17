@@ -7,6 +7,7 @@ import {
   classifyTurnSource,
   formatAutoModelName,
   isAutonomousWakePrompt,
+  isTransientTransportError,
   parseTriageDecision,
   resolvePersistedRouterMode,
   resolveTurnRouteDecision,
@@ -726,4 +727,127 @@ test("orchestrator mode keeps human turns on Google, injects orchestrator guidel
   const gWake = [];
   await handlers.get("before_agent_start")({ prompt: "Tidy-up: tidy your memory.", systemPromptOptions: { promptGuidelines: gWake } });
   assert.equal(gWake.length, 0);
+});
+
+test("transient transport drop (e.g. WebSocket 1012) retries same model once before downgrading and honors ToS", async () => {
+  const { registerPiaductRouter } = await import("../extensions/router.ts");
+
+  assert.equal(isTransientTransportError("WebSocket closed with code 1012 (Service Restart)"), true);
+  assert.equal(isTransientTransportError("read ECONNRESET"), true);
+  assert.equal(isTransientTransportError("TypeError: fetch failed"), true);
+  assert.equal(isTransientTransportError("429 quota exceeded"), false);
+  assert.equal(isTransientTransportError("401 Unauthorized"), false);
+  assert.equal(isTransientTransportError("529 overloaded_error"), false);
+
+  const cfg = defaultProfileConfig("transient-test", "personal");
+  const reg = makeRegistry(
+    [
+      { provider: "google-ai-ultra", id: "gemini-4-neon" },
+      { provider: "openai-codex", id: "gpt-6.2-sol" },
+      { provider: "openai-codex", id: "gpt-6.1-terra" },
+      { provider: "google", id: "gemini-4-neon" },
+    ],
+    new Set(["google-ai-ultra", "openai-codex", "google"]),
+  );
+
+  // 1) First 1012 drop on gpt-6.2-sol during autonomous wake keeps gpt-6.2-sol instead of dropping to gpt-6.1-terra.
+  const retry1 = selectRoute({
+    mode: "codex",
+    reason: "retry",
+    turnSource: "autonomous_wake",
+    virtualThinking: "high",
+    failed: {
+      model: { provider: "openai-codex", id: "gpt-6.2-sol" },
+      message: { errorMessage: "WebSocket closed with code 1012 (Service Restart)" },
+    },
+    previousTransientRetryKey: null,
+    registry: reg,
+    config: cfg,
+  });
+  assert.equal(retry1.provider, "openai-codex");
+  assert.equal(retry1.modelId, "gpt-6.2-sol");
+  assert.equal(retry1.nextTransientRetryKey, "openai-codex/gpt-6.2-sol");
+
+  // 2) Second consecutive 1012 drop downgrades to gpt-6.1-terra and clears transient state.
+  const retry2 = selectRoute({
+    mode: "codex",
+    reason: "retry",
+    turnSource: "autonomous_wake",
+    virtualThinking: "high",
+    failed: {
+      model: { provider: "openai-codex", id: "gpt-6.2-sol" },
+      message: { errorMessage: "WebSocket closed with code 1012 (Service Restart)" },
+    },
+    previousTransientRetryKey: "openai-codex/gpt-6.2-sol",
+    registry: reg,
+    config: cfg,
+  });
+  assert.equal(retry2.provider, "openai-codex");
+  assert.equal(retry2.modelId, "gpt-6.1-terra");
+  assert.equal(retry2.nextTransientRetryKey, null);
+
+  // 3) Non-transient 429 quota error downgrades immediately on first retry.
+  const quotaRetry = selectRoute({
+    mode: "codex",
+    reason: "retry",
+    turnSource: "autonomous_wake",
+    virtualThinking: "high",
+    failed: {
+      model: { provider: "openai-codex", id: "gpt-6.2-sol" },
+      message: { errorMessage: "429 Too Many Requests: quota exceeded" },
+    },
+    previousTransientRetryKey: null,
+    registry: reg,
+    config: cfg,
+  });
+  assert.equal(quotaRetry.modelId, "gpt-6.1-terra");
+  assert.equal(quotaRetry.nextTransientRetryKey, null);
+
+  // 4) Runtime virtual model wrapper stores lastTransientRetryKey only when it changes and clears after next turn.
+  let registeredVirtual = null;
+  registerPiaductRouter(
+    {
+      on() {},
+      registerVirtualModel(def) {
+        registeredVirtual = def;
+      },
+      registerCommand() {},
+      appendEntry() {},
+    },
+    cfg,
+    { turnSource: "human" },
+  );
+  const ctx = { modelRegistry: reg };
+  const wakeMsgs = [{ role: "user", content: "──── From: Chief of Staff ────\nReview MR" }];
+  const r1 = await registeredVirtual.route(
+    {
+      reason: "retry",
+      thinkingLevel: "high",
+      messages: wakeMsgs,
+      failed: {
+        model: { provider: "openai-codex", id: "gpt-6.2-sol" },
+        message: { errorMessage: "WebSocket closed 1012 Service Restart" },
+      },
+      state: undefined,
+    },
+    ctx,
+  );
+  assert.equal(r1.model.id, "gpt-6.2-sol");
+  assert.deepEqual(r1.state, { lastTransientRetryKey: "openai-codex/gpt-6.2-sol" });
+
+  const r2 = await registeredVirtual.route(
+    {
+      reason: "retry",
+      thinkingLevel: "high",
+      messages: wakeMsgs,
+      failed: {
+        model: { provider: "openai-codex", id: "gpt-6.2-sol" },
+        message: { errorMessage: "WebSocket closed 1012 Service Restart" },
+      },
+      state: r1.state,
+    },
+    ctx,
+  );
+  assert.equal(r2.model.id, "gpt-6.1-terra");
+  assert.deepEqual(r2.state, { lastTransientRetryKey: null });
 });

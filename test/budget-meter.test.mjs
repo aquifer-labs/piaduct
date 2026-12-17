@@ -8,6 +8,7 @@ import test from "node:test";
 import {
   compactToolOutputText,
   formatMeterStatus,
+  pruneOldScratchEntries,
   pruneOldSpillFiles,
 } from "../extensions/budget-meter.ts";
 
@@ -79,5 +80,39 @@ test("pruneOldSpillFiles removes old logs and trims excess files while keeping n
     assert.equal(fs.existsSync(keepTxt), true);
   } finally {
     fs.rmSync(spillDir, { recursive: true, force: true });
+  }
+});
+
+test("pruneOldScratchEntries removes old entries inside piaduct/scratch and refuses unsafe paths", () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "piaduct-scratch-test-"));
+  const safeScratch = path.join(base, "piaduct", "scratch");
+  const outsideDir = path.join(base, "other", "scratch");
+  try {
+    fs.mkdirSync(path.join(safeScratch, "old-dir"), { recursive: true });
+    fs.writeFileSync(path.join(safeScratch, "old-dir", "tmp.txt"), "old", "utf8");
+    fs.mkdirSync(path.join(safeScratch, "fresh-dir"), { recursive: true });
+    fs.writeFileSync(path.join(safeScratch, "fresh-dir", "tmp.txt"), "fresh", "utf8");
+    fs.writeFileSync(path.join(safeScratch, "old.txt"), "old-file", "utf8");
+    fs.mkdirSync(path.join(outsideDir, "must-stay"), { recursive: true });
+
+    const now = 1_700_200_000_000;
+    const oldTime = new Date(now - 72 * 3600_000);
+    const freshTime = new Date(now - 10_000);
+    fs.utimesSync(path.join(safeScratch, "old-dir"), oldTime, oldTime);
+    fs.utimesSync(path.join(safeScratch, "old.txt"), oldTime, oldTime);
+    fs.utimesSync(path.join(safeScratch, "fresh-dir"), freshTime, freshTime);
+    fs.utimesSync(path.join(outsideDir, "must-stay"), oldTime, oldTime);
+
+    assert.equal(pruneOldScratchEntries(outsideDir, { nowMs: now }), 0);
+    assert.equal(pruneOldScratchEntries("/tmp", { nowMs: now }), 0);
+    assert.equal(fs.existsSync(path.join(outsideDir, "must-stay")), true);
+
+    const deleted = pruneOldScratchEntries(safeScratch, { nowMs: now });
+    assert.equal(deleted, 2);
+    assert.equal(fs.existsSync(path.join(safeScratch, "old-dir")), false);
+    assert.equal(fs.existsSync(path.join(safeScratch, "old.txt")), false);
+    assert.equal(fs.existsSync(path.join(safeScratch, "fresh-dir")), true);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
   }
 });

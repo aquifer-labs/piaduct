@@ -104,6 +104,44 @@ export function pruneOldSpillFiles(
   return deleted;
 }
 
+/** Remove stale entries inside a Piaduct-managed `.../piaduct/scratch` directory. */
+export function pruneOldScratchEntries(
+  scratchDir: string,
+  opts: { maxAgeMs?: number; nowMs?: number } = {},
+): number {
+  const maxAgeMs = opts.maxAgeMs ?? 48 * 3600_000;
+  const nowMs = opts.nowMs ?? Date.now();
+  const resolved = path.resolve(scratchDir || "");
+  if (
+    path.basename(resolved) !== "scratch" ||
+    path.basename(path.dirname(resolved)) !== "piaduct"
+  ) {
+    return 0;
+  }
+
+  let names: string[];
+  try {
+    names = fs.readdirSync(resolved);
+  } catch {
+    return 0;
+  }
+
+  let deleted = 0;
+  for (const name of names) {
+    const entryPath = path.join(resolved, name);
+    try {
+      const st = fs.lstatSync(entryPath);
+      if (nowMs - st.mtimeMs > maxAgeMs) {
+        fs.rmSync(entryPath, { recursive: true, force: true });
+        deleted += 1;
+      }
+    } catch {
+      // Ignore concurrent cleanup or permission errors.
+    }
+  }
+  return deleted;
+}
+
 export function registerPiaductBudgetMeter(pi: ExtensionAPI, config: PiaductProfileConfig): void {
   const maxChars = config.toolResultMaxChars ?? 24_000;
   const spillDir =
@@ -129,6 +167,9 @@ export function registerPiaductBudgetMeter(pi: ExtensionAPI, config: PiaductProf
   pi.on("session_start", async (_event, ctx) => {
     state.startedAtMs = Date.now();
     pruneOldSpillFiles(spillDir);
+    if (process.env.PIADUCT_SCRATCHPAD_DIR?.trim() && !process.env.ORCA_CHAT_SCRATCH_DIR?.trim()) {
+      pruneOldScratchEntries(process.env.PIADUCT_SCRATCHPAD_DIR.trim());
+    }
     syncMeter(ctx);
   });
 

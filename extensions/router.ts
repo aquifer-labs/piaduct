@@ -18,6 +18,20 @@ export interface RouteCandidateResult {
   modelId: string;
   thinkingLevel: CandidateSpec["thinkingLevel"];
   model: unknown;
+  nextTransientRetryKey?: string | null;
+}
+
+const NON_TRANSIENT_ERROR_RE =
+  /\b(?:400|401|403|404|413|422|429|529)\b|rate[\s_-]*limit|quota|exhausted|insufficient|unauthorized|forbidden|invalid(?:[\s_-]+(?:api|model|request|argument))?|context[\s_-]*(?:length|window)|overloaded/i;
+const TRANSIENT_TRANSPORT_ERROR_RE =
+  /\b1012\b|service restart|websocket\s+closed|econnreset|etimedout|epipe|econnrefused|socket hang up|fetch failed|bad gateway|service unavailable|gateway timeout|\b50[234]\b/i;
+
+/** Returns true only for transient transport drops (e.g. WebSocket 1012), never quota/auth/4xx errors. */
+export function isTransientTransportError(errorMessage?: string): boolean {
+  const msg = (errorMessage || "").trim();
+  if (!msg) return false;
+  if (NON_TRANSIENT_ERROR_RE.test(msg)) return false;
+  return TRANSIENT_TRANSPORT_ERROR_RE.test(msg);
 }
 
 export interface MinimalModelRegistry {
@@ -553,11 +567,24 @@ export function selectRoute(params: {
   turnSource?: TurnSource;
   virtualThinking?: string;
   previous?: { model: { provider?: string; id?: string }; thinkingLevel?: string };
-  failed?: { model: { provider?: string; id?: string }; thinkingLevel?: string };
+  failed?: { model: { provider?: string; id?: string }; thinkingLevel?: string; message?: { errorMessage?: string } };
+  failedErrorMessage?: string;
+  previousTransientRetryKey?: string | null;
   registry: MinimalModelRegistry;
   config: PiaductProfileConfig;
 }): RouteCandidateResult {
-  const { mode, reason, turnSource = "human", virtualThinking, previous, failed, registry, config } = params;
+  const {
+    mode,
+    reason,
+    turnSource = "human",
+    virtualThinking,
+    previous,
+    failed,
+    failedErrorMessage,
+    previousTransientRetryKey = null,
+    registry,
+    config,
+  } = params;
   const judgeModel = config.router?.judgeModel || "gpt-6.3-astra";
 
   // Fail-closed ToS guard: autonomous wakes and scheduled automations must never select or fall back
@@ -582,6 +609,7 @@ export function selectRoute(params: {
         modelId: previous.model.id || "",
         thinkingLevel: (previous.thinkingLevel as CandidateSpec["thinkingLevel"]) || "medium",
         model: previous.model,
+        nextTransientRetryKey: null,
       };
     }
   }
@@ -610,10 +638,30 @@ export function selectRoute(params: {
     return undefined;
   };
 
-  // On retry, skip the failed model first; if nothing else exists, allow any compliant available model.
+  // On the first transient transport drop (e.g. WebSocket 1012 Service Restart), retry the same
+  // compliant model once before falling back to secondary candidates such as gpt-6.1-terra.
+  const errMsg = failedErrorMessage ?? failed?.message?.errorMessage;
+  const isTransient = reason === "retry" && Boolean(failedKey) && isTransientTransportError(errMsg);
+  const retrySameOnce = isTransient && previousTransientRetryKey !== failedKey;
+
+  if (retrySameOnce) {
+    const pickedTransient = tryList(false);
+    if (pickedTransient) {
+      const pickedKey = `${pickedTransient.provider}/${pickedTransient.modelId}`;
+      return {
+        ...pickedTransient,
+        nextTransientRetryKey: pickedKey === failedKey ? failedKey : null,
+      };
+    }
+  }
+
+  // On subsequent/non-transient retry, skip the failed model first; if nothing else exists, allow any compliant available model.
   const picked = tryList(reason === "retry") ?? tryList(false);
   if (picked) {
-    return picked;
+    return {
+      ...picked,
+      nextTransientRetryKey: null,
+    };
   }
 
   // Last resort: pick any authenticated & policy-allowed model EXCEPT the manual-only judge model.
@@ -628,6 +676,7 @@ export function selectRoute(params: {
           modelId: m.id,
           thinkingLevel: "medium",
           model: m,
+          nextTransientRetryKey: null,
         };
       }
     }
@@ -765,6 +814,8 @@ export function registerPiaductRouter(
         }
       }
 
+      const prevState = request.state as { lastTransientRetryKey?: string | null } | undefined;
+      const prevRetryKey = prevState?.lastTransientRetryKey ?? null;
       const picked = selectRoute({
         mode: routeMode,
         reason: request.reason,
@@ -772,13 +823,17 @@ export function registerPiaductRouter(
         virtualThinking: routeThinking,
         previous: request.previous as any,
         failed: request.failed as any,
+        failedErrorMessage: (request.failed as any)?.message?.errorMessage,
+        previousTransientRetryKey: prevRetryKey,
         registry: ctx.modelRegistry as MinimalModelRegistry,
         config: cfg,
       });
       if (turnCtx) turnCtx.lastProvider = picked.provider;
+      const nextRetryKey = picked.nextTransientRetryKey ?? null;
       return {
         model: picked.model as any,
         thinkingLevel: picked.thinkingLevel,
+        ...(nextRetryKey !== prevRetryKey ? { state: { lastTransientRetryKey: nextRetryKey } } : {}),
       };
     },
   });
