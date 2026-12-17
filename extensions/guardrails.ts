@@ -4,12 +4,14 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolCallEvent } from "@earendil-works/pi-coding-agent";
+import { createTranslator, resolveLocale, type TranslateFn } from "../lib/i18n.ts";
 import {
   expandEnvAndHome,
   isProviderAllowed,
   type ExternalPreToolHookConfig,
   type PiaductProfileConfig,
 } from "../lib/profile-config.ts";
+import { evaluateNativeGuard, loadGuardRuleset } from "../lib/shell-guard.ts";
 import type { PiaductTurnContext, TurnSource } from "./router.ts";
 
 export interface DenyRule {
@@ -343,9 +345,12 @@ export function formatApprovalPrompt(params: {
   hookToolName?: string;
   input: Record<string, unknown>;
   reason?: string;
+  t?: TranslateFn;
 }): { title: string; message: string } {
   const displayTool = params.hookToolName || normalizeHookToolName(params.toolName);
-  const title = `Approve ${displayTool}?`;
+  const title = params.t
+    ? params.t("guard.approve_title", { tool: displayTool })
+    : `Approve ${displayTool}?`;
   const input = params.input || {};
   let summary = "";
   if (typeof input.command === "string" && input.command.trim()) {
@@ -484,7 +489,14 @@ export function registerPiaductGuardrails(
   config: PiaductProfileConfig,
   turnCtx?: PiaductTurnContext,
 ): void {
-  const { rules, warnings } = loadDenyOverlays(config.denyOverlayFiles);
+  const locale = resolveLocale(config.locale);
+  const t = createTranslator(locale, config.localeDir);
+  const effectiveCfg: PiaductProfileConfig = { ...config, locale };
+  const { rules, warnings } = loadDenyOverlays(effectiveCfg.denyOverlayFiles);
+  const nativeLoaded = effectiveCfg.nativeGuard?.enabled
+    ? loadGuardRuleset(effectiveCfg.nativeGuard.rulesFiles, process.env, effectiveCfg.nativeGuard)
+    : undefined;
+  const allWarnings = [...warnings, ...(nativeLoaded?.warnings || [])];
   let warnedOnce = false;
   // Reset every run so "Allow <rule> for this run" never leaks across user runs or into automations.
   const runAllowedRules = new Set<string>();
@@ -492,10 +504,10 @@ export function registerPiaductGuardrails(
   const checkActiveProvider = (ctx: ExtensionContext) => {
     const provider = ctx.model?.provider;
     if (!provider || provider === "piaduct") return;
-    const res = isProviderAllowed(provider, config);
+    const res = isProviderAllowed(provider, effectiveCfg);
     if (!res.allowed) {
       ctx.ui?.notify?.(
-        `${res.reason} Switch to a compliant model (/model) or use piaduct/auto.`,
+        t("guard.blocked_provider", { reason: res.reason }),
         "error",
       );
       try {
@@ -514,9 +526,9 @@ export function registerPiaductGuardrails(
 
   pi.on("session_start", async (_event, ctx) => {
     runAllowedRules.clear();
-    if (!warnedOnce && warnings.length > 0) {
+    if (!warnedOnce && allWarnings.length > 0) {
       warnedOnce = true;
-      for (const w of warnings) {
+      for (const w of allWarnings) {
         ctx.ui?.notify?.(w, "warning");
       }
     }
@@ -539,13 +551,78 @@ export function registerPiaductGuardrails(
     checkActiveProvider(ctx);
   });
 
+  const handleAskDecision = async (
+    event: ToolCallEvent,
+    input: Record<string, unknown>,
+    ctx: ExtensionContext,
+    verdict: {
+      reason?: string;
+      hookToolName?: string;
+      askMode?: "block" | "confirm" | "select" | "allow";
+      onceOnly?: boolean;
+      ruleKey?: string;
+    },
+  ): Promise<{ block: true; reason: string } | undefined> => {
+    const reason = verdict.reason || "Action requires approval.";
+    if (isNonInteractiveTurn(turnCtx?.turnSource, process.env) || !ctx.hasUI) {
+      return { block: true, reason };
+    }
+    const ruleKey =
+      verdict.ruleKey ||
+      extractGuardRuleKey(reason, verdict.hookToolName || event.toolName);
+    if (verdict.askMode === "select" && !verdict.onceOnly) {
+      if (runAllowedRules.has(ruleKey)) {
+        return;
+      }
+      if (typeof ctx.ui?.select === "function") {
+        const { title, message } = formatApprovalPrompt({
+          toolName: event.toolName,
+          hookToolName: verdict.hookToolName,
+          input,
+          reason,
+          t,
+        });
+        const allowOnceLabel = t("guard.allow_once");
+        const allowRunOption = t("guard.allow_for_run", { rule: ruleKey });
+        const denyLabel = t("guard.deny");
+        const rawSelectTitle = `${title}\n${message}`;
+        const selectTitle =
+          rawSelectTitle.length > 800 ? `${rawSelectTitle.slice(0, 797)}...` : rawSelectTitle;
+        const choice = await ctx.ui.select(selectTitle, [allowOnceLabel, allowRunOption, denyLabel]);
+        if (choice === allowRunOption) {
+          runAllowedRules.add(ruleKey);
+          return;
+        }
+        if (choice === allowOnceLabel) {
+          return;
+        }
+        return { block: true, reason: t("guard.user_declined", { reason }) };
+      }
+    }
+    if (typeof ctx.ui?.confirm !== "function") {
+      return { block: true, reason };
+    }
+    const { title, message } = formatApprovalPrompt({
+      toolName: event.toolName,
+      hookToolName: verdict.hookToolName,
+      input,
+      reason,
+      t,
+    });
+    const approved = await ctx.ui.confirm(title, message);
+    if (approved !== true) {
+      return { block: true, reason: t("guard.user_declined", { reason }) };
+    }
+    return undefined;
+  };
+
   pi.on("tool_call", async (event: ToolCallEvent, ctx) => {
     const input = (event.input || {}) as Record<string, unknown>;
     const verdict = evaluateToolCall({
       toolName: event.toolName,
       input,
       activeProvider: ctx.model?.provider === "piaduct" ? undefined : ctx.model?.provider,
-      config,
+      config: effectiveCfg,
       denyRules: rules,
     });
     if (verdict.block) {
@@ -553,61 +630,36 @@ export function registerPiaductGuardrails(
         ? { block: true, reason: verdict.reason }
         : { block: true, reason: verdict.reason, terminate: true };
     }
+
+    if (nativeLoaded) {
+      const nativeVerdict = evaluateNativeGuard({
+        toolName: event.toolName,
+        input,
+        config: effectiveCfg,
+        ruleset: nativeLoaded.ruleset,
+        cwd: process.cwd(),
+      });
+      if (nativeVerdict.action === "deny") {
+        return { block: true, reason: nativeVerdict.reason };
+      }
+      if (nativeVerdict.action === "ask") {
+        const res = await handleAskDecision(event, input, ctx, nativeVerdict);
+        if (res) return res;
+      }
+    }
+
     const hookVerdict = runExternalPreToolHooks({
       toolName: event.toolName,
       input,
       cwd: process.cwd(),
-      hooks: config.preToolHooks,
+      hooks: effectiveCfg.preToolHooks,
     });
     if (hookVerdict.action === "deny") {
       return { block: true, reason: hookVerdict.reason };
     }
     if (hookVerdict.action === "ask") {
-      if (isNonInteractiveTurn(turnCtx?.turnSource, process.env) || !ctx.hasUI) {
-        return { block: true, reason: hookVerdict.reason };
-      }
-      const ruleKey =
-        hookVerdict.ruleKey ||
-        extractGuardRuleKey(hookVerdict.reason || "", hookVerdict.hookToolName || event.toolName);
-      if (hookVerdict.askMode === "select" && !hookVerdict.onceOnly) {
-        if (runAllowedRules.has(ruleKey)) {
-          return;
-        }
-        if (typeof ctx.ui?.select === "function") {
-          const { title, message } = formatApprovalPrompt({
-            toolName: event.toolName,
-            hookToolName: hookVerdict.hookToolName,
-            input,
-            reason: hookVerdict.reason,
-          });
-          const allowRunOption = `Allow ${ruleKey} for this run`;
-          const rawSelectTitle = `${title}\n${message}`;
-          const selectTitle =
-            rawSelectTitle.length > 800 ? `${rawSelectTitle.slice(0, 797)}...` : rawSelectTitle;
-          const choice = await ctx.ui.select(selectTitle, ["Allow once", allowRunOption, "Deny"]);
-          if (choice === allowRunOption) {
-            runAllowedRules.add(ruleKey);
-            return;
-          }
-          if (choice === "Allow once") {
-            return;
-          }
-          return { block: true, reason: `User declined approval: ${hookVerdict.reason}` };
-        }
-      }
-      if (typeof ctx.ui?.confirm !== "function") {
-        return { block: true, reason: hookVerdict.reason };
-      }
-      const { title, message } = formatApprovalPrompt({
-        toolName: event.toolName,
-        hookToolName: hookVerdict.hookToolName,
-        input,
-        reason: hookVerdict.reason,
-      });
-      const approved = await ctx.ui.confirm(title, message);
-      if (approved !== true) {
-        return { block: true, reason: `User declined approval: ${hookVerdict.reason}` };
-      }
+      const res = await handleAskDecision(event, input, ctx, hookVerdict);
+      if (res) return res;
     }
   });
 }

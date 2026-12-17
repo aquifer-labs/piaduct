@@ -145,3 +145,89 @@ test("resolveWorkerTarget review role selects cross-vendor read-only judge safel
   assert.equal(fromCodexWake.modelId, "gemini-4-neon");
   assert.equal(fromCodexWake.readOnly, true);
 });
+
+test("resolveWorkerTarget validates explicit provider/model honestly and Orca liveness hook registers", async () => {
+  const { registerPiaductDelegate } = await import("../extensions/delegate.ts");
+  const cfg = { ...defaultProfileConfig("personal", "personal"), locale: "en" };
+  const fakeReg = {
+    find(p, id) {
+      if (p === "google-ai-ultra" && id === "gemini-4-neon") return { provider: p, id };
+      if (p === "openai-codex" && id === "gpt-6.2-sol") return { provider: p, id };
+      return undefined;
+    },
+    hasConfiguredAuth() {
+      return true;
+    },
+    getAvailable() {
+      return [
+        { provider: "google-ai-ultra", id: "gemini-4-neon" },
+        { provider: "openai-codex", id: "gpt-6.2-sol" },
+      ];
+    },
+  };
+
+  // Explicit authenticated Google Neon works on human turn
+  const explicitOk = resolveWorkerTarget("review", cfg, "high", "human", "google-ai-ultra", {
+    provider: "google-ai-ultra",
+    model: "gemini-4-neon",
+    registry: fakeReg,
+  });
+  assert.equal(explicitOk.provider, "google-ai-ultra");
+  assert.equal(explicitOk.modelId, "gemini-4-neon");
+  assert.equal(explicitOk.readOnly, true);
+
+  // Explicit unavailable model (e.g. opus-5.5 in google-ai-ultra) throws clear error instead of silent codex fallback
+  assert.throws(
+    () =>
+      resolveWorkerTarget("review", cfg, "high", "human", "google-ai-ultra", {
+        model: "google-ai-ultra/opus-5.5",
+        registry: fakeReg,
+      }),
+    /not available or authenticated.*google-ai-ultra\/gemini-4-neon/i,
+  );
+
+  // Consumer OAuth explicit override blocked on autonomous wake
+  assert.throws(
+    () =>
+      resolveWorkerTarget("review", cfg, "high", "autonomous_wake", "openai-codex", {
+        model: "google-ai-ultra/gemini-4-neon",
+        registry: fakeReg,
+      }),
+    /ToS guard/,
+  );
+
+  // Orca liveness hook registration
+  const sym = Symbol.for("@agegr/pi-web/session-liveness/v1");
+  const prevReg = globalThis[sym];
+  let registeredProvider = null;
+  let released = false;
+  globalThis[sym] = {
+    version: 1,
+    hasActiveProvider: () => false,
+    register(provider) {
+      registeredProvider = provider;
+      return () => {
+        released = true;
+      };
+    },
+  };
+  try {
+    const handlers = new Map();
+    const fakePi = {
+      on(ev, fn) {
+        handlers.set(ev, fn);
+      },
+      registerTool() {},
+      registerCommand() {},
+    };
+    registerPiaductDelegate(fakePi, cfg);
+    await handlers.get("session_start")({}, { sessionManager: { getSessionId: () => "s1" } });
+    assert.ok(registeredProvider);
+    assert.equal(registeredProvider.isActive(), false);
+    await handlers.get("session_shutdown")({});
+    assert.equal(released, true);
+  } finally {
+    if (prevReg === undefined) delete globalThis[sym];
+    else globalThis[sym] = prevReg;
+  }
+});

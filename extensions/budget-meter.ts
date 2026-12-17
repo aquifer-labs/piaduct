@@ -4,7 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
+import { resolveLocale } from "../lib/i18n.ts";
 import type { PiaductProfileConfig } from "../lib/profile-config.ts";
+import {
+  collectOsMemorySnapshot,
+  evaluateResourceAdmission,
+  formatResourceReport,
+} from "../lib/resource-guard.ts";
 
 export interface MeterState {
   turns: number;
@@ -215,5 +221,15 @@ export function registerPiaductBudgetMeter(pi: ExtensionAPI, config: PiaductProf
           : {}),
       };
     }
+  });
+
+  pi.registerCommand("resources", {
+    description: "Show OS-native RAM, VM pressure level, swap, and agent-tree RSS status",
+    async handler(_args, ctx) {
+      const snap = collectOsMemorySnapshot();
+      const verdict = evaluateResourceAdmission({ snapshot: snap });
+      const report = formatResourceReport(verdict, resolveLocale(config.locale), config.localeDir);
+      ctx.ui?.notify?.(report, verdict.safe ? "info" : "warning");
+    },
   });
 }

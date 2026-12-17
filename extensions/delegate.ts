@@ -5,8 +5,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createTranslator, resolveLocale } from "../lib/i18n.ts";
 import { isProviderAllowed, type PiaductProfileConfig } from "../lib/profile-config.ts";
-import type { PiaductTurnContext, TurnSource } from "./router.ts";
+import type { MinimalModelRegistry, PiaductTurnContext, TurnSource } from "./router.ts";
 import type { ModelUsageInput } from "./usage-tracker.ts";
 
 export type WorkerRole = "codex" | "google" | "structured" | "fast" | "scout" | "review" | "local";
@@ -29,18 +30,78 @@ export interface SubagentParsedResult {
 
 const MAX_RESULT_CHARS = 30_000;
 
-/** Resolve a Piaduct worker role to a policy-compliant provider/model/thinking tuple. */
+export interface ExplicitModelOverride {
+  provider?: string;
+  model?: string;
+  registry?: MinimalModelRegistry;
+}
+
+/** Resolve a Piaduct worker role (or explicit model override) to a policy-compliant provider/model/thinking tuple. */
 export function resolveWorkerTarget(
   role: WorkerRole,
   config: PiaductProfileConfig,
   thinkingOverride?: WorkerThinking,
   turnSource: TurnSource = "human",
   parentProvider?: string,
+  explicit?: ExplicitModelOverride,
 ): ResolvedWorkerTarget {
   const r = config.router || {};
   const rawPrimary = r.primaryProvider || "google-ai-ultra";
   const consumerOAuth = new Set(r.consumerOAuthProviders ?? ["google-ai-ultra", "antigravity"]);
   const apiProvider = r.apiProvider || "google";
+  const judgeModel = r.judgeModel || "gpt-6.3-astra";
+  const locale = resolveLocale(config.locale);
+  const t = createTranslator(locale, config.localeDir);
+
+  const rawExpModel = explicit?.model?.trim();
+  const slashIdx = rawExpModel && rawExpModel.includes("/") ? rawExpModel.indexOf("/") : -1;
+  const expProvider =
+    explicit?.provider?.trim() || (slashIdx !== -1 ? rawExpModel!.slice(0, slashIdx) : undefined);
+  const expModelId = slashIdx !== -1 ? rawExpModel!.slice(slashIdx + 1) : rawExpModel;
+
+  if (expProvider || expModelId) {
+    const prov = expProvider || (rawPrimary.startsWith("google") ? rawPrimary : apiProvider);
+    const mod = expModelId || (prov.startsWith("google") ? r.primaryOrchestratorModel || "gemini-4-neon" : r.workerModel || "gpt-6.2-sol");
+    const targetName = `${prov}/${mod}`;
+    const availableStr =
+      explicit?.registry?.getAvailable?.()
+        ?.map((m) => `${m.provider}/${m.id}`)
+        .slice(0, 12)
+        .join(", ") || "none";
+
+    if (mod === judgeModel) {
+      throw new Error(
+        `Piaduct delegate refuses to auto-dispatch manual-only judge model "${judgeModel}". Use /router judge manually.`,
+      );
+    }
+    if (turnSource !== "human" && consumerOAuth.has(prov)) {
+      throw new Error(
+        `Piaduct delegate ToS guard: consumer provider "${prov}" cannot run on turnSource=${turnSource}.`,
+      );
+    }
+    const gate = isProviderAllowed(prov, config);
+    if (!gate.allowed) {
+      throw new Error(gate.reason || `Provider "${prov}" is blocked in this profile.`);
+    }
+    if (explicit?.registry) {
+      const found = explicit.registry.find(prov, mod);
+      const hasAuth =
+        found &&
+        (typeof explicit.registry.hasConfiguredAuth === "function"
+          ? explicit.registry.hasConfiguredAuth(found)
+          : true);
+      if (!found || !hasAuth) {
+        throw new Error(t("delegate.unavailable_model", { model: targetName, available: availableStr }));
+      }
+    }
+    return {
+      role,
+      provider: prov,
+      modelId: mod,
+      thinkingLevel: thinkingOverride || "high",
+      readOnly: role === "scout" || role === "review",
+    };
+  }
   const apiAllowed =
     turnSource === "automation_api" &&
     !consumerOAuth.has(apiProvider) &&
@@ -62,7 +123,6 @@ export function resolveWorkerTarget(
 
   const localProvider = r.localProvider || "lmstudio";
   const localModel = r.localModel || "qwen3.5-9b";
-  const judgeModel = r.judgeModel || "gpt-6.3-astra";
 
   let target: ResolvedWorkerTarget;
   switch (role) {
@@ -300,13 +360,48 @@ export function registerPiaductDelegate(
   );
   let activeDelegates = 0;
 
+  // Report active delegate workers to Orca's native session-liveness registry so chats aren't killed mid-delegate.
+  const ORCA_LIVENESS_KEY = Symbol.for("@agegr/pi-web/session-liveness/v1");
+  let releaseLiveness: (() => void) | undefined;
+  pi.on("session_start", async (_event, ctx) => {
+    try {
+      releaseLiveness?.();
+      releaseLiveness = undefined;
+      const reg = (globalThis as any)[ORCA_LIVENESS_KEY];
+      const sm = (ctx as any)?.sessionManager;
+      const sessionId = sm?.getSessionId?.();
+      const sessionFile = sm?.getSessionFile?.();
+      if (reg?.version === 1 && typeof reg.register === "function" && sessionId) {
+        releaseLiveness = reg.register({
+          name: `piaduct-delegate:${config.profileName}`,
+          sessionId,
+          ...(sessionFile ? { sessionFile } : {}),
+          isActive: () => activeDelegates > 0,
+        });
+      }
+    } catch {
+      // Ignore outside Orca host
+    }
+  });
+  pi.on("session_shutdown", async () => {
+    try {
+      releaseLiveness?.();
+    } catch {
+      // ignore
+    }
+    releaseLiveness = undefined;
+  });
+
   const runWorker = async (params: {
     role: WorkerRole;
     task: string;
     cwd?: string;
     thinking?: WorkerThinking;
+    provider?: string;
+    model?: string;
     timeoutSec?: number;
     parentProvider?: string;
+    registry?: MinimalModelRegistry;
     signal?: AbortSignal;
     onUpdate?: (update: any) => void;
     workBaseCwd: string;
@@ -319,13 +414,26 @@ export function registerPiaductDelegate(
       };
     }
     const turnSource = turnCtx?.turnSource ?? "human";
-    const target = resolveWorkerTarget(
-      params.role,
-      config,
-      params.thinking,
-      turnSource,
-      params.parentProvider,
-    );
+    let target: ResolvedWorkerTarget;
+    try {
+      target = resolveWorkerTarget(
+        params.role,
+        config,
+        params.thinking,
+        turnSource,
+        params.parentProvider,
+        params.provider || params.model
+          ? { provider: params.provider, model: params.model, registry: params.registry }
+          : undefined,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        text: `[delegate] ${msg}`,
+        details: { error: msg, requestedProvider: params.provider, requestedModel: params.model },
+        isError: true,
+      };
+    }
     const args = buildSubagentArgs({ target, task: params.task });
     const workDir = params.cwd ? path.resolve(params.workBaseCwd, params.cwd) : params.workBaseCwd;
     const timeoutMs = Math.min(Math.max(Number(params.timeoutSec || 300), 10), 900) * 1000;
@@ -445,6 +553,7 @@ export function registerPiaductDelegate(
       "Delegate a focused, self-contained subtask to an isolated Pi worker subprocess on the Piaduct model grid: " +
       "codex (gpt-6.2-sol code executor), google (gemini-4-hydrogen daily worker), structured (gpt-6.1-terra), " +
       "fast (flash-lite / gpt-6-luna), scout (read-only recon), review (read-only cross-vendor second opinion), or local (LM Studio). " +
+      "Pass optional provider/model ONLY when a specific model is requested; Piaduct fails honestly instead of substituting another vendor if unavailable. " +
       "Workers inherit profile guardrails and never invoke gpt-6.3-astra.",
     parameters: {
       type: "object",
@@ -459,6 +568,14 @@ export function registerPiaductDelegate(
         task: {
           type: "string",
           description: "Self-contained instructions, target file paths, and acceptance criteria.",
+        },
+        provider: {
+          type: "string",
+          description: "Optional explicit provider override (validated against profile policy, auth, and ToS).",
+        },
+        model: {
+          type: "string",
+          description: "Optional explicit model id (or provider/model) override; fails honestly if unavailable.",
         },
         cwd: {
           type: "string",
@@ -487,8 +604,11 @@ export function registerPiaductDelegate(
         task: params.task,
         cwd: params.cwd,
         thinking: params.thinking as WorkerThinking | undefined,
+        provider: typeof params.provider === "string" ? params.provider : undefined,
+        model: typeof params.model === "string" ? params.model : undefined,
         timeoutSec: params.timeoutSec,
         parentProvider,
+        registry: (ctx as any)?.modelRegistry,
         signal,
         onUpdate,
         workBaseCwd: ctx.cwd,
@@ -503,11 +623,18 @@ export function registerPiaductDelegate(
 
   if (typeof pi.registerCommand === "function") {
     pi.registerCommand("second-opinion", {
-      description: "Run a read-only cross-vendor second opinion worker on a prompt/diff: /second-opinion <question>",
+      description: "Run a read-only cross-vendor second opinion: /second-opinion [--model provider/id] <question>",
       handler: async (args, ctx) => {
-        const prompt = String(args || "").trim();
+        const raw = String(args || "").trim();
+        let requestedModel: string | undefined;
+        let prompt = raw;
+        const mMatch = /^--model(?:=|\s+)(\S+)\s+([\s\S]+)$/.exec(raw);
+        if (mMatch) {
+          requestedModel = mMatch[1];
+          prompt = mMatch[2].trim();
+        }
         if (!prompt) {
-          ctx.ui?.notify?.("Usage: /second-opinion <question or file paths to review>", "warning");
+          ctx.ui?.notify?.("Usage: /second-opinion [--model provider/id] <question or file paths>", "warning");
           return;
         }
         const parentProvider =
@@ -517,7 +644,9 @@ export function registerPiaductDelegate(
         const res = await runWorker({
           role: "review",
           task: prompt,
+          model: requestedModel,
           parentProvider,
+          registry: (ctx as any)?.modelRegistry,
           workBaseCwd: (ctx as any)?.cwd || process.cwd(),
         });
         ctx.ui?.notify?.(res.text, res.isError ? "warning" : "info");

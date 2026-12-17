@@ -61,9 +61,22 @@ export interface ExternalPreToolHookConfig {
   onceOnlyPatterns?: string[];
 }
 
+export interface NativeGuardConfig {
+  enabled?: boolean;
+  rulesFiles?: string[];
+  extraScratchpadDirs?: string[];
+  askBehavior?: "block" | "confirm" | "select" | "allow";
+  hardDenyPatterns?: string[];
+  onceOnlyPatterns?: string[];
+  unknownSqlDecision?: "ask" | "deny";
+  sqlAskMode?: "all" | "destructive";
+}
+
 export interface PiaductProfileConfig {
   profileName: string;
   profileKind: ProfileKind;
+  locale?: string;
+  localeDir?: string;
   allowedProviders?: string[];
   blockedProviders?: string[];
   router?: RouterProfileConfig;
@@ -72,6 +85,7 @@ export interface PiaductProfileConfig {
   blockLocalMemoryWrites?: boolean;
   allowLocalMemoryFiles?: string[];
   denyOverlayFiles?: string[];
+  nativeGuard?: NativeGuardConfig;
   preToolHooks?: ExternalPreToolHookConfig[];
   toolResultMaxChars?: number;
   maxConcurrentDelegates?: number;
@@ -192,6 +206,24 @@ export function loadProfileConfig(
       denyOverlayFiles: Array.isArray(parsed.denyOverlayFiles)
         ? parsed.denyOverlayFiles
         : base.denyOverlayFiles,
+      nativeGuard: parsed.nativeGuard
+        ? {
+            ...parsed.nativeGuard,
+            rulesFiles: Array.isArray(parsed.nativeGuard.rulesFiles)
+              ? parsed.nativeGuard.rulesFiles.map((p) => expandEnvAndHome(String(p), env).value).filter(Boolean)
+              : undefined,
+            extraScratchpadDirs: Array.isArray(parsed.nativeGuard.extraScratchpadDirs)
+              ? parsed.nativeGuard.extraScratchpadDirs
+                  .map((p) => expandEnvAndHome(String(p), env).value)
+                  .filter(Boolean)
+              : undefined,
+          }
+        : base.nativeGuard,
+      locale: typeof parsed.locale === "string" ? parsed.locale : base.locale,
+      localeDir:
+        typeof parsed.localeDir === "string"
+          ? expandEnvAndHome(parsed.localeDir, env).value
+          : base.localeDir,
       preToolHooks: Array.isArray(parsed.preToolHooks)
         ? parsed.preToolHooks
             .filter((h): h is ExternalPreToolHookConfig => Boolean(h && typeof h.command === "string"))
