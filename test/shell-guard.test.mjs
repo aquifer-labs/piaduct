@@ -112,7 +112,7 @@ test("shell-guard enforces git push, SQL read/write, and MCP rules including (?i
           },
           {
             id: "analytics-write",
-            tool: "^mcp__analytics__run_query$",
+            tool: "^mcp__analytics[a-z0-9-]*__run_query$",
             sql_field: "query",
             why: "DDL or DML query",
           },
@@ -183,7 +183,7 @@ test("shell-guard enforces git push, SQL read/write, and MCP rules including (?i
     );
     assert.equal(
       evaluateNativeGuard({
-        toolName: "mcp__analytics__run_query",
+        toolName: "mcp__analytics_prod__run_query",
         input: { query: "INSERT INTO t VALUES (1)" },
         config: cfg,
         ruleset,

@@ -27,7 +27,7 @@ Swapouts:                                      68100.
 test("parseDarwinMemoryStats uses XNU pressure level, reclaimable RAM, and agent tree RSS", () => {
   const psRaw = [
     "  100     1 409600 /Applications/Orca.app/Contents/MacOS/Orca",
-    "  101   100 1048576 /Users/demo/.local/bin/pi",
+    "  101   100 1048576 /usr/local/bin/pi",
     "  200     1 2097152 /Applications/Safari.app/Contents/MacOS/Safari",
   ].join("\n");
 

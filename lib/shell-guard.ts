@@ -1291,9 +1291,20 @@ export function evaluateNativeGuard(params: {
       }
     }
   } else if (normalizedTool.startsWith("mcp__")) {
+    // Support Pi/Codex server names normalized with underscores against hyphenated rule regexes.
+    const splitIdx = normalizedTool.indexOf("__", 5);
+    const toolCandidates = [normalizedTool];
+    if (splitIdx !== -1) {
+      const serverName = normalizedTool.slice(5, splitIdx);
+      const toolSuffix = normalizedTool.slice(splitIdx + 2);
+      const altHyphen = `mcp__${serverName.replace(/_/g, "-")}__${toolSuffix}`;
+      const altUnder = `mcp__${serverName.replace(/-/g, "_")}__${toolSuffix}`;
+      if (!toolCandidates.includes(altHyphen)) toolCandidates.push(altHyphen);
+      if (!toolCandidates.includes(altUnder)) toolCandidates.push(altUnder);
+    }
     for (const rule of ruleset.mcp) {
       const re = compilePortableRegex(rule.tool);
-      if (!re || !re.test(normalizedTool)) continue;
+      if (!re || !toolCandidates.some((cand) => re.test(cand))) continue;
       if (rule.when && !matchesMcpWhen(rule.when, input)) continue;
       if (rule.sql_field) {
         const q = getNestedField(input, rule.sql_field);
