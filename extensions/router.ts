@@ -11,8 +11,25 @@ import {
   type PiaductProfileConfig,
   type RouterMode,
 } from "../lib/profile-config.ts";
+import {
+  annotateGoogleInteractionsRetryableError,
+  annotateRetryableStreamError,
+  classifyAssistantError,
+  isGoogleInteractionsStreamFailure,
+  isProviderStreamFailure,
+  isTransientTransportError,
+} from "../lib/retry-policy.ts";
 
-export { unwrapOpenBotEnvelope, unwrapOrcaEnvelope };
+export {
+  annotateGoogleInteractionsRetryableError,
+  annotateRetryableStreamError,
+  classifyAssistantError,
+  isGoogleInteractionsStreamFailure,
+  isProviderStreamFailure,
+  isTransientTransportError,
+  unwrapOpenBotEnvelope,
+  unwrapOrcaEnvelope,
+};
 
 export interface CandidateSpec {
   provider: string;
@@ -27,56 +44,6 @@ export interface RouteCandidateResult {
   model: unknown;
   nextTransientRetryKey?: string | null;
   nextTransientRetryCount?: number;
-}
-
-const NON_TRANSIENT_ERROR_RE =
-  /\b(?:400|401|403|404|413|422|429|529)\b|rate[\s_-]*limit|quota|exhausted|insufficient|unauthorized|forbidden|invalid(?:[\s_-]+(?:api|model|request|argument))?|context[\s_-]*(?:length|window)|overloaded/i;
-const TRANSIENT_TRANSPORT_ERROR_RE =
-  /\b1012\b|service restart|websocket\s+closed|econnreset|etimedout|epipe|econnrefused|socket hang up|other side closed|und_err_socket|fetch failed|connect\s+timeout|und_err_connect_timeout|client network socket disconnected|tls\s+connection|bad gateway|service unavailable|gateway timeout|\b50[234]\b/i;
-const NON_RETRYABLE_GOOGLE_LIMIT_RE =
-  /reached\s+(?:your\s+monthly|today's)\s+.*?(?:allowance|limit)|monthly\s+google\s+ai\s+ultra\s+allowance\s+reached|is\s+not\s+available\s+on\s+the\s+google\s+ai\s+ultra\s+plan|insufficient_quota|out\s+of\s+budget|quota\s+exceeded|\bbilling\b|subscription_sharing_usage_limit_exceeded|subscription_sharing_workplace_individual_usage_limit_exceeded|GoUsageLimitError|FreeUsageLimitError/i;
-const GOOGLE_INTERACTIONS_STATUS_FAILED_RE =
-  /\binteraction ended with status\s+(?:failed|incomplete)\b/i;
-const GOOGLE_INTERACTIONS_PREMATURE_EOF_RE =
-  /\bgoogle stream ended before interaction\.completed\b/i;
-const ALREADY_ANNOTATED_RETRYABLE_RE =
-  /provider stopped with:\s*error|stream ended before a terminal response event/i;
-
-/** Returns true only for transient transport drops (e.g. WebSocket 1012), never quota/auth/4xx errors. */
-export function isTransientTransportError(errorMessage?: string): boolean {
-  const msg = (errorMessage || "").trim();
-  if (!msg) return false;
-  if (NON_TRANSIENT_ERROR_RE.test(msg)) return false;
-  return TRANSIENT_TRANSPORT_ERROR_RE.test(msg);
-}
-
-/** True for mid-turn Google Interactions stream failures omitted by pi-ai's default retry pattern. */
-export function isGoogleInteractionsStreamFailure(errorMessage?: string): boolean {
-  const msg = (errorMessage || "").trim();
-  if (!msg) return false;
-  if (NON_TRANSIENT_ERROR_RE.test(msg) || NON_RETRYABLE_GOOGLE_LIMIT_RE.test(msg)) {
-    return false;
-  }
-  return (
-    GOOGLE_INTERACTIONS_STATUS_FAILED_RE.test(msg) ||
-    GOOGLE_INTERACTIONS_PREMATURE_EOF_RE.test(msg)
-  );
-}
-
-/** Annotate retryable Google Interactions terminal errors so Pi triggers auto-retry and failover. */
-export function annotateGoogleInteractionsRetryableError<
-  T extends { role?: string; stopReason?: string; errorMessage?: string },
->(message: T | undefined): T | undefined {
-  if (!message || message.role !== "assistant" || message.stopReason !== "error") {
-    return undefined;
-  }
-  const msg = typeof message.errorMessage === "string" ? message.errorMessage.trim() : "";
-  if (!isGoogleInteractionsStreamFailure(msg)) return undefined;
-  if (ALREADY_ANNOTATED_RETRYABLE_RE.test(msg)) return undefined;
-  const suffix = GOOGLE_INTERACTIONS_PREMATURE_EOF_RE.test(msg)
-    ? " (stream ended before a terminal response event)"
-    : " (provider stopped with: error)";
-  return { ...message, errorMessage: `${msg}${suffix}` };
 }
 
 export interface MinimalModelRegistry {
@@ -426,26 +393,38 @@ export function buildCandidates(
 
   if (mode === "codex") {
     if (level === "xhigh") {
-      return [
+      const list: CandidateSpec[] = [
         { provider: workerProvider, modelId: wSol, thinkingLevel: "xhigh" },
-        { provider: workerProvider, modelId: wTerra, thinkingLevel: "high" },
-        { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
       ];
+      if (wTerra !== wSol) {
+        list.push({ provider: workerProvider, modelId: wTerra, thinkingLevel: "high" });
+      }
+      list.push({ provider: localProvider, modelId: localModel, thinkingLevel: "off" });
+      return list;
     }
     if (level === "high") {
-      return [
+      const list: CandidateSpec[] = [
         { provider: workerProvider, modelId: wSol, thinkingLevel: "high" },
-        { provider: workerProvider, modelId: wTerra, thinkingLevel: "high" },
-        { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
       ];
+      if (wTerra !== wSol) {
+        list.push({ provider: workerProvider, modelId: wTerra, thinkingLevel: "high" });
+      }
+      list.push({ provider: localProvider, modelId: localModel, thinkingLevel: "off" });
+      return list;
     }
     if (level === "medium") {
-      return [
-        { provider: workerProvider, modelId: wTerra, thinkingLevel: "high" },
-        { provider: workerProvider, modelId: wSol, thinkingLevel: "medium" },
+      const wStructuredThink = r.workerStructuredThinking || "high";
+      const list: CandidateSpec[] = [
+        { provider: workerProvider, modelId: wTerra, thinkingLevel: wStructuredThink },
+      ];
+      if (wSol !== wTerra) {
+        list.push({ provider: workerProvider, modelId: wSol, thinkingLevel: "medium" });
+      }
+      list.push(
         { provider: workerProvider, modelId: wLuna, thinkingLevel: "medium" },
         { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
-      ];
+      );
+      return list;
     }
     return [
       { provider: workerProvider, modelId: wLuna, thinkingLevel: "medium" },
@@ -633,11 +612,11 @@ export function selectRoute(params: {
     }
   }
 
-  // On Google Interactions mid-turn failures, prefer another compliant provider before another same-provider model.
-  const isInteractionsFailure =
-    reason === "retry" && Boolean(failedKey) && isGoogleInteractionsStreamFailure(errMsg);
+  // On mid-turn provider stream failures, prefer another compliant provider before another same-provider model.
+  const isStreamFailure =
+    reason === "retry" && Boolean(failedKey) && isProviderStreamFailure(errMsg);
   const picked =
-    (isInteractionsFailure
+    (isStreamFailure
       ? tryList({ skipFailed: true, skipFailedProvider: true }) ?? tryList({ skipFailed: true })
       : tryList({ skipFailed: reason === "retry" })) ?? tryList({ skipFailed: false });
   if (picked) {
@@ -711,12 +690,13 @@ export function registerPiaductRouter(
   let activeMode: RouterMode = defaultMode;
   let localModelOverride: string | undefined;
   let triageOverride: boolean | undefined;
-  const MAX_GOOGLE_INTERACTIONS_RECOVERIES = 2;
-  let googleInteractionsRecoveryAttempts = 0;
+  let streamRecoveryAttempts = 0;
+  let transportAnnotationAttempts = 0;
   const failedModelsThisRun = new Set<string>();
 
   const resetRecoveryState = () => {
-    googleInteractionsRecoveryAttempts = 0;
+    streamRecoveryAttempts = 0;
+    transportAnnotationAttempts = 0;
     failedModelsThisRun.clear();
   };
 
@@ -768,13 +748,27 @@ export function registerPiaductRouter(
       resetRecoveryState();
       return;
     }
-    if (googleInteractionsRecoveryAttempts >= MAX_GOOGLE_INTERACTIONS_RECOVERIES) {
+    const annotated = annotateRetryableStreamError(msg);
+    if (!annotated) return;
+    const cfg = effectiveConfig();
+    if (annotated.kind === "provider_stream_failure") {
+      const maxStreamRecoveries = Math.min(
+        5,
+        Math.max(0, cfg.router?.maxStreamRecoveryRetries ?? 2),
+      );
+      if (streamRecoveryAttempts >= maxStreamRecoveries) {
+        return;
+      }
+      streamRecoveryAttempts += 1;
+      return { message: annotated.message };
+    }
+    const maxTransportAnnotations =
+      Math.min(10, Math.max(1, cfg.router?.maxSameModelTransientRetries ?? 3)) + 1;
+    if (transportAnnotationAttempts >= maxTransportAnnotations) {
       return;
     }
-    const annotated = annotateGoogleInteractionsRetryableError(msg);
-    if (!annotated) return;
-    googleInteractionsRecoveryAttempts += 1;
-    return { message: annotated };
+    transportAnnotationAttempts += 1;
+    return { message: annotated.message };
   });
 
   pi.on("before_agent_start", async (event: any) => {

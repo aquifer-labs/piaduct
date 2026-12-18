@@ -31,6 +31,7 @@ export interface RouterProfileConfig {
   workerProvider?: string;
   workerModel?: string;
   workerStructuredModel?: string;
+  workerStructuredThinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   workerFastModel?: string;
   judgeProvider?: string;
   judgeModel?: string;
@@ -43,6 +44,7 @@ export interface RouterProfileConfig {
   triageModel?: string;
   triageTimeoutMs?: number;
   maxSameModelTransientRetries?: number;
+  maxStreamRecoveryRetries?: number;
 }
 
 export interface ArtesianProfileConfig {
@@ -158,6 +160,7 @@ export function defaultProfileConfig(
       triageApiKeyEnv: "LMSTUDIO_API_KEY",
       triageTimeoutMs: 1200,
       maxSameModelTransientRetries: 3,
+      maxStreamRecoveryRetries: 2,
     },
     protectedPaths: [],
     blockRouteChange: false,

@@ -131,6 +131,25 @@ test("codex mode routes xhigh/high->gpt-6.2-sol, medium->gpt-6.1-terra, low->gpt
   });
   assert.equal(low.modelId, "gpt-6-luna");
   assert.equal(low.thinkingLevel, "medium");
+
+  const customMedCfg = {
+    ...cfg,
+    router: {
+      ...cfg.router,
+      workerStructuredModel: "gpt-6.2-sol",
+      workerStructuredThinking: "medium",
+    },
+  };
+  const customMed = selectRoute({
+    mode: "codex",
+    reason: "user",
+    virtualThinking: "medium",
+    registry: reg,
+    config: customMedCfg,
+  });
+  assert.equal(customMed.provider, "openai-codex");
+  assert.equal(customMed.modelId, "gpt-6.2-sol");
+  assert.equal(customMed.thinkingLevel, "medium");
 });
 
 test("gpt-6.3-astra is never auto-selected in normal/failover paths and activates only in judge mode", () => {
