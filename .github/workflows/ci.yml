@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   ci:
-    name: Node CI
+    name: CI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
