@@ -4,11 +4,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { defaultProfileConfig } from "../lib/profile-config.ts";
 import {
+  annotateGoogleInteractionsRetryableError,
   classifyTurnSource,
   formatAutoModelName,
   isAutonomousWakePrompt,
+  isGoogleInteractionsStreamFailure,
   isTransientTransportError,
   parseTriageDecision,
+  registerPiaductRouter,
   resolvePersistedRouterMode,
   resolveTurnRouteDecision,
   resolveTurnRouteMode,
@@ -903,4 +906,216 @@ test("transient transport drops (1012, ECONNRESET, Connect Timeout) retry same m
   );
   assert.equal(rFailover.model.id, "gpt-6.1-terra");
   assert.deepEqual(rFailover.state, { lastTransientRetryKey: null, lastTransientRetryCount: 0 });
+});
+
+test("google-interactions mid-turn stream errors are annotated for retry and fail over across providers (issue #1)", async () => {
+  // 1) Classifier detects terminal google-interactions failures and rejects quota/allowance/4xx errors.
+  assert.equal(isGoogleInteractionsStreamFailure("Interaction ended with status failed"), true);
+  assert.equal(isGoogleInteractionsStreamFailure("Interaction ended with status incomplete"), true);
+  assert.equal(
+    isGoogleInteractionsStreamFailure("Google stream ended before interaction.completed"),
+    true,
+  );
+  assert.equal(isGoogleInteractionsStreamFailure("Monthly Google AI Ultra allowance reached"), false);
+  assert.equal(
+    isGoogleInteractionsStreamFailure("You have reached your monthly usage allowance"),
+    false,
+  );
+  assert.equal(
+    isGoogleInteractionsStreamFailure("gemini-4-neon is not available on the Google AI Ultra plan"),
+    false,
+  );
+  assert.equal(isGoogleInteractionsStreamFailure("429 quota exceeded"), false);
+  assert.equal(isGoogleInteractionsStreamFailure("401 Unauthorized"), false);
+  assert.equal(isGoogleInteractionsStreamFailure("context length exceeded"), false);
+  assert.equal(isTransientTransportError("Interaction ended with status failed"), false);
+
+  // 2) Annotation helper suffix-tags both failure messages idempotently and ignores non-retryable cases.
+  const rawFailed = {
+    role: "assistant",
+    stopReason: "error",
+    errorMessage: "Interaction ended with status failed",
+  };
+  const annotatedFailed = annotateGoogleInteractionsRetryableError(rawFailed);
+  assert.ok(annotatedFailed);
+  assert.match(annotatedFailed.errorMessage, /provider stopped with: error/i);
+  assert.equal(annotateGoogleInteractionsRetryableError(annotatedFailed), undefined);
+
+  const rawEof = {
+    role: "assistant",
+    stopReason: "error",
+    errorMessage: "Google stream ended before interaction.completed",
+  };
+  const annotatedEof = annotateGoogleInteractionsRetryableError(rawEof);
+  assert.ok(annotatedEof);
+  assert.match(annotatedEof.errorMessage, /stream ended before a terminal response event/i);
+  assert.equal(annotateGoogleInteractionsRetryableError(annotatedEof), undefined);
+
+  assert.equal(
+    annotateGoogleInteractionsRetryableError({
+      role: "assistant",
+      stopReason: "stop",
+      errorMessage: "Interaction ended with status failed",
+    }),
+    undefined,
+  );
+  assert.equal(
+    annotateGoogleInteractionsRetryableError({
+      role: "assistant",
+      stopReason: "error",
+      errorMessage: "Monthly Google AI Ultra allowance reached",
+    }),
+    undefined,
+  );
+
+  // 3) selectRoute fails over across providers first (google-ai-ultra -> openai-codex) and falls back within provider if needed.
+  const cfg = defaultProfileConfig("interactions-test", "personal");
+  const fullReg = makeRegistry(
+    [
+      { provider: "google-ai-ultra", id: "gemini-4-neon" },
+      { provider: "google-ai-ultra", id: "gemini-4-hydrogen" },
+      { provider: "openai-codex", id: "gpt-6.2-sol" },
+      { provider: "openai-codex", id: "gpt-6.1-terra" },
+      { provider: "google", id: "gemini-4-hydrogen" },
+    ],
+    new Set(["google-ai-ultra", "openai-codex", "google"]),
+  );
+
+  const crossProvider = selectRoute({
+    mode: "google",
+    reason: "retry",
+    turnSource: "human",
+    virtualThinking: "high",
+    failed: {
+      model: { provider: "google-ai-ultra", id: "gemini-4-neon" },
+      message: annotatedFailed,
+    },
+    registry: fullReg,
+    config: cfg,
+  });
+  assert.equal(crossProvider.provider, "openai-codex");
+  assert.equal(crossProvider.modelId, "gpt-6.2-sol");
+
+  const ultraOnlyReg = makeRegistry(
+    [
+      { provider: "google-ai-ultra", id: "gemini-4-neon" },
+      { provider: "google-ai-ultra", id: "gemini-4-hydrogen" },
+    ],
+    new Set(["google-ai-ultra"]),
+  );
+  const sameProviderFallback = selectRoute({
+    mode: "google",
+    reason: "retry",
+    turnSource: "human",
+    virtualThinking: "high",
+    failed: {
+      model: { provider: "google-ai-ultra", id: "gemini-4-neon" },
+      message: annotatedEof,
+    },
+    registry: ultraOnlyReg,
+    config: cfg,
+  });
+  assert.equal(sameProviderFallback.provider, "google-ai-ultra");
+  assert.equal(sameProviderFallback.modelId, "gemini-4-hydrogen");
+
+  // 4) ToS fail-closed guard stays enforced on retry during autonomous wakes / automations.
+  const wakeFailover = selectRoute({
+    mode: "api",
+    reason: "retry",
+    turnSource: "automation_api",
+    virtualThinking: "high",
+    failed: {
+      model: { provider: "google", id: "gemini-4-neon" },
+      message: annotatedFailed,
+    },
+    registry: fullReg,
+    config: cfg,
+  });
+  assert.equal(wakeFailover.provider, "openai-codex");
+  assert.notEqual(wakeFailover.provider, "google-ai-ultra");
+
+  // 5) Runtime extension caps message_end recoveries at 2 per run, resets on success, and avoids ping-pong.
+  const handlers = new Map();
+  let registeredVirtual = null;
+  registerPiaductRouter(
+    {
+      on(name, fn) {
+        handlers.set(name, fn);
+      },
+      registerVirtualModel(def) {
+        registeredVirtual = def;
+      },
+      registerCommand() {},
+      appendEntry() {},
+    },
+    cfg,
+    { turnSource: "human" },
+  );
+
+  const onMessageEnd = handlers.get("message_end");
+  const onAgentStart = handlers.get("agent_start");
+  assert.equal(typeof onMessageEnd, "function");
+  assert.equal(typeof onAgentStart, "function");
+
+  await onAgentStart();
+  const r1 = await onMessageEnd({ message: rawFailed });
+  assert.ok(r1?.message?.errorMessage);
+  const r2 = await onMessageEnd({ message: rawEof });
+  assert.ok(r2?.message?.errorMessage);
+  const r3 = await onMessageEnd({ message: rawFailed });
+  assert.equal(r3, undefined);
+
+  // Successful assistant message resets recovery budget.
+  await onMessageEnd({ message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ok" }] } });
+  const rAfterSuccess = await onMessageEnd({ message: rawFailed });
+  assert.ok(rAfterSuccess?.message?.errorMessage);
+
+  // Failed-model tracking skips both gemini-4-neon and gpt-6.2-sol on sequential failures in one run.
+  const ctx = { modelRegistry: fullReg };
+  const humanMsgs = [{ role: "user", content: "Analyze the architecture" }];
+  const retry1 = await registeredVirtual.route(
+    {
+      reason: "retry",
+      thinkingLevel: "high",
+      messages: humanMsgs,
+      failed: {
+        model: { provider: "google-ai-ultra", id: "gemini-4-neon" },
+        message: annotatedFailed,
+      },
+    },
+    ctx,
+  );
+  assert.equal(retry1.model.provider, "openai-codex");
+  assert.equal(retry1.model.id, "gpt-6.2-sol");
+
+  const retry2 = await registeredVirtual.route(
+    {
+      reason: "retry",
+      thinkingLevel: "high",
+      messages: humanMsgs,
+      failed: {
+        model: { provider: "openai-codex", id: "gpt-6.2-sol" },
+        message: { errorMessage: "upstream request failed" },
+      },
+    },
+    ctx,
+  );
+  assert.equal(retry2.model.id, "gemini-4-hydrogen");
+  assert.notEqual(retry2.model.id, "gemini-4-neon");
+
+  const retry3 = await registeredVirtual.route(
+    {
+      reason: "retry",
+      thinkingLevel: "high",
+      messages: humanMsgs,
+      failed: {
+        model: { provider: "google-ai-ultra", id: "gemini-4-hydrogen" },
+        message: rawEof,
+      },
+    },
+    ctx,
+  );
+  assert.equal(retry3.model.provider, "openai-codex");
+  assert.equal(retry3.model.id, "gpt-6.1-terra");
+  assert.notEqual(retry3.model.id, "gpt-6.2-sol");
 });

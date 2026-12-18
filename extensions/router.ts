@@ -33,6 +33,14 @@ const NON_TRANSIENT_ERROR_RE =
   /\b(?:400|401|403|404|413|422|429|529)\b|rate[\s_-]*limit|quota|exhausted|insufficient|unauthorized|forbidden|invalid(?:[\s_-]+(?:api|model|request|argument))?|context[\s_-]*(?:length|window)|overloaded/i;
 const TRANSIENT_TRANSPORT_ERROR_RE =
   /\b1012\b|service restart|websocket\s+closed|econnreset|etimedout|epipe|econnrefused|socket hang up|other side closed|und_err_socket|fetch failed|connect\s+timeout|und_err_connect_timeout|client network socket disconnected|tls\s+connection|bad gateway|service unavailable|gateway timeout|\b50[234]\b/i;
+const NON_RETRYABLE_GOOGLE_LIMIT_RE =
+  /reached\s+(?:your\s+monthly|today's)\s+.*?(?:allowance|limit)|monthly\s+google\s+ai\s+ultra\s+allowance\s+reached|is\s+not\s+available\s+on\s+the\s+google\s+ai\s+ultra\s+plan|insufficient_quota|out\s+of\s+budget|quota\s+exceeded|\bbilling\b|subscription_sharing_usage_limit_exceeded|subscription_sharing_workplace_individual_usage_limit_exceeded|GoUsageLimitError|FreeUsageLimitError/i;
+const GOOGLE_INTERACTIONS_STATUS_FAILED_RE =
+  /\binteraction ended with status\s+(?:failed|incomplete)\b/i;
+const GOOGLE_INTERACTIONS_PREMATURE_EOF_RE =
+  /\bgoogle stream ended before interaction\.completed\b/i;
+const ALREADY_ANNOTATED_RETRYABLE_RE =
+  /provider stopped with:\s*error|stream ended before a terminal response event/i;
 
 /** Returns true only for transient transport drops (e.g. WebSocket 1012), never quota/auth/4xx errors. */
 export function isTransientTransportError(errorMessage?: string): boolean {
@@ -40,6 +48,35 @@ export function isTransientTransportError(errorMessage?: string): boolean {
   if (!msg) return false;
   if (NON_TRANSIENT_ERROR_RE.test(msg)) return false;
   return TRANSIENT_TRANSPORT_ERROR_RE.test(msg);
+}
+
+/** True for mid-turn Google Interactions stream failures omitted by pi-ai's default retry pattern. */
+export function isGoogleInteractionsStreamFailure(errorMessage?: string): boolean {
+  const msg = (errorMessage || "").trim();
+  if (!msg) return false;
+  if (NON_TRANSIENT_ERROR_RE.test(msg) || NON_RETRYABLE_GOOGLE_LIMIT_RE.test(msg)) {
+    return false;
+  }
+  return (
+    GOOGLE_INTERACTIONS_STATUS_FAILED_RE.test(msg) ||
+    GOOGLE_INTERACTIONS_PREMATURE_EOF_RE.test(msg)
+  );
+}
+
+/** Annotate retryable Google Interactions terminal errors so Pi triggers auto-retry and failover. */
+export function annotateGoogleInteractionsRetryableError<
+  T extends { role?: string; stopReason?: string; errorMessage?: string },
+>(message: T | undefined): T | undefined {
+  if (!message || message.role !== "assistant" || message.stopReason !== "error") {
+    return undefined;
+  }
+  const msg = typeof message.errorMessage === "string" ? message.errorMessage.trim() : "";
+  if (!isGoogleInteractionsStreamFailure(msg)) return undefined;
+  if (ALREADY_ANNOTATED_RETRYABLE_RE.test(msg)) return undefined;
+  const suffix = GOOGLE_INTERACTIONS_PREMATURE_EOF_RE.test(msg)
+    ? " (stream ended before a terminal response event)"
+    : " (provider stopped with: error)";
+  return { ...message, errorMessage: `${msg}${suffix}` };
 }
 
 export interface MinimalModelRegistry {
@@ -490,6 +527,7 @@ export function selectRoute(params: {
   failedErrorMessage?: string;
   previousTransientRetryKey?: string | null;
   previousTransientRetryCount?: number;
+  previousFailedModels?: readonly string[];
   registry: MinimalModelRegistry;
   config: PiaductProfileConfig;
 }): RouteCandidateResult {
@@ -503,6 +541,7 @@ export function selectRoute(params: {
     failedErrorMessage,
     previousTransientRetryKey = null,
     previousTransientRetryCount,
+    previousFailedModels,
     registry,
     config,
   } = params;
@@ -538,10 +577,22 @@ export function selectRoute(params: {
 
   const candidates = buildCandidates(mode, virtualThinking, config);
   const failedKey = failed?.model ? `${failed.model.provider}/${failed.model.id}` : null;
+  const failedProvider = failed?.model?.provider || null;
+  const failedSet = new Set<string>(previousFailedModels || []);
+  if (reason === "retry" && failedKey) {
+    failedSet.add(failedKey);
+  }
 
-  const tryList = (skipFailed: boolean): RouteCandidateResult | undefined => {
+  const tryList = (opts: {
+    skipFailed: boolean;
+    skipFailedProvider?: boolean;
+  }): RouteCandidateResult | undefined => {
     for (const c of candidates) {
-      if (skipFailed && failedKey && `${c.provider}/${c.modelId}` === failedKey) {
+      const key = `${c.provider}/${c.modelId}`;
+      if (opts.skipFailed && failedSet.has(key)) {
+        continue;
+      }
+      if (opts.skipFailedProvider && failedProvider && c.provider === failedProvider) {
         continue;
       }
       if (!isProviderAllowed(c.provider, effectivePolicy).allowed) {
@@ -570,7 +621,7 @@ export function selectRoute(params: {
   const retrySameModel = isTransient && prevCount < maxSameModelRetries;
 
   if (retrySameModel) {
-    const pickedTransient = tryList(false);
+    const pickedTransient = tryList({ skipFailed: false });
     if (pickedTransient) {
       const pickedKey = `${pickedTransient.provider}/${pickedTransient.modelId}`;
       const keptSame = pickedKey === failedKey;
@@ -582,8 +633,13 @@ export function selectRoute(params: {
     }
   }
 
-  // On subsequent/non-transient retry, skip the failed model first; if nothing else exists, allow any compliant available model.
-  const picked = tryList(reason === "retry") ?? tryList(false);
+  // On Google Interactions mid-turn failures, prefer another compliant provider before another same-provider model.
+  const isInteractionsFailure =
+    reason === "retry" && Boolean(failedKey) && isGoogleInteractionsStreamFailure(errMsg);
+  const picked =
+    (isInteractionsFailure
+      ? tryList({ skipFailed: true, skipFailedProvider: true }) ?? tryList({ skipFailed: true })
+      : tryList({ skipFailed: reason === "retry" })) ?? tryList({ skipFailed: false });
   if (picked) {
     return {
       ...picked,
@@ -592,21 +648,26 @@ export function selectRoute(params: {
     };
   }
 
-  // Last resort: pick any authenticated & policy-allowed model EXCEPT the manual-only judge model.
+  // Last resort: pick any authenticated & policy-allowed model EXCEPT the manual-only judge model (skipping failed models first).
   if (typeof registry.getAvailable === "function") {
-    for (const m of registry.getAvailable()) {
-      if (mode !== "judge" && m.id === judgeModel) {
-        continue;
-      }
-      if (isProviderAllowed(m.provider, effectivePolicy).allowed) {
-        return {
-          provider: m.provider,
-          modelId: m.id,
-          thinkingLevel: "medium",
-          model: m,
-          nextTransientRetryKey: null,
-          nextTransientRetryCount: 0,
-        };
+    for (const skipFailedInFallback of [true, false]) {
+      for (const m of registry.getAvailable()) {
+        if (mode !== "judge" && m.id === judgeModel) {
+          continue;
+        }
+        if (skipFailedInFallback && failedSet.has(`${m.provider}/${m.id}`)) {
+          continue;
+        }
+        if (isProviderAllowed(m.provider, effectivePolicy).allowed) {
+          return {
+            provider: m.provider,
+            modelId: m.id,
+            thinkingLevel: "medium",
+            model: m,
+            nextTransientRetryKey: null,
+            nextTransientRetryCount: 0,
+          };
+        }
       }
     }
   }
@@ -650,6 +711,14 @@ export function registerPiaductRouter(
   let activeMode: RouterMode = defaultMode;
   let localModelOverride: string | undefined;
   let triageOverride: boolean | undefined;
+  const MAX_GOOGLE_INTERACTIONS_RECOVERIES = 2;
+  let googleInteractionsRecoveryAttempts = 0;
+  const failedModelsThisRun = new Set<string>();
+
+  const resetRecoveryState = () => {
+    googleInteractionsRecoveryAttempts = 0;
+    failedModelsThisRun.clear();
+  };
 
   const effectiveConfig = (): PiaductProfileConfig => {
     if (!localModelOverride && triageOverride === undefined) return config;
@@ -682,9 +751,30 @@ export function registerPiaductRouter(
 
   pi.on("session_start", async (_event, ctx) => {
     if (turnCtx) turnCtx.turnSource = "human";
+    resetRecoveryState();
     const branch = ctx.sessionManager?.getBranch?.();
     activeMode = resolvePersistedRouterMode(branch, defaultMode);
     syncRouterStatus(ctx);
+  });
+
+  pi.on("agent_start", async () => {
+    resetRecoveryState();
+  });
+
+  pi.on("message_end", async (event: any) => {
+    const msg = event?.message;
+    if (!msg || msg.role !== "assistant") return;
+    if (msg.stopReason !== "error") {
+      resetRecoveryState();
+      return;
+    }
+    if (googleInteractionsRecoveryAttempts >= MAX_GOOGLE_INTERACTIONS_RECOVERIES) {
+      return;
+    }
+    const annotated = annotateGoogleInteractionsRetryableError(msg);
+    if (!annotated) return;
+    googleInteractionsRecoveryAttempts += 1;
+    return { message: annotated };
   });
 
   pi.on("before_agent_start", async (event: any) => {
@@ -748,6 +838,14 @@ export function registerPiaductRouter(
         | undefined;
       const prevRetryKey = prevState?.lastTransientRetryKey ?? null;
       const prevRetryCount = prevState?.lastTransientRetryCount ?? (prevRetryKey ? 1 : 0);
+      if (request.reason === "user") {
+        failedModelsThisRun.clear();
+      } else if (request.reason === "retry" && (request.failed as any)?.model) {
+        const failedModel = (request.failed as any).model;
+        if (failedModel.provider && failedModel.id) {
+          failedModelsThisRun.add(`${failedModel.provider}/${failedModel.id}`);
+        }
+      }
       const picked = selectRoute({
         mode: routeMode,
         reason: request.reason,
@@ -758,6 +856,8 @@ export function registerPiaductRouter(
         failedErrorMessage: (request.failed as any)?.message?.errorMessage,
         previousTransientRetryKey: prevRetryKey,
         previousTransientRetryCount: prevRetryCount,
+        previousFailedModels:
+          request.reason === "retry" ? Array.from(failedModelsThisRun) : undefined,
         registry: ctx.modelRegistry as MinimalModelRegistry,
         config: cfg,
       });
