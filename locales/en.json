@@ -13,6 +13,7 @@
   "guard.unparsed_command": "guard could not parse command ({heads}) that it must inspect",
   "guard.unknown_sql": "SQL query could not be parsed statically. Save the query to a file first instead of inline execution.",
   "guard.rules_unreadable": "Cannot load guard rules ({error}); native guard inactive.",
+  "rule.rm-recursive": "recursive delete outside the session scratchpad (put temp files in $ORCA_CHAT_SCRATCH_DIR or $PIADUCT_SCRATCHPAD_DIR)",
   "delegate.unavailable_model": "Requested model \"{model}\" is not available or authenticated in this Piaduct profile. Authenticated matches: {available}",
   "delegate.cross_vendor_note": "Note: Requested judge model unavailable; using authenticated cross-vendor model.",
   "resources.title": "OS Memory & Swap Status ({platform})",

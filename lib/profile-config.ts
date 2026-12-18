@@ -42,6 +42,7 @@ export interface RouterProfileConfig {
   triageApiKeyEnv?: string;
   triageModel?: string;
   triageTimeoutMs?: number;
+  maxSameModelTransientRetries?: number;
 }
 
 export interface ArtesianProfileConfig {
@@ -156,6 +157,7 @@ export function defaultProfileConfig(
       triageBaseUrl: "http://127.0.0.1:1234/v1",
       triageApiKeyEnv: "LMSTUDIO_API_KEY",
       triageTimeoutMs: 1200,
+      maxSameModelTransientRetries: 3,
     },
     protectedPaths: [],
     blockRouteChange: false,

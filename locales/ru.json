@@ -25,7 +25,7 @@
   "resources.reason.pressure": "повышенное давление памяти ОС",
   "resources.reason.agent_rss": "достигнут общий лимит RSS агентов (12 GiB)",
   "resources.reason.active_swapouts": "идёт активный сброс страниц в swap (Swapouts)",
-  "rule.rm-recursive": "рекурсивное удаление за пределами scratchpad текущей сессии",
+  "rule.rm-recursive": "рекурсивное удаление за пределами scratchpad текущей сессии (для temp-файлов используйте $ORCA_CHAT_SCRATCH_DIR или $PIADUCT_SCRATCHPAD_DIR)",
   "rule.find-delete": "find -delete за пределами scratchpad текущей сессии",
   "rule.shred": "безвозвратное затирание файлов",
   "rule.git-push-force": "git push с перезаписью истории",

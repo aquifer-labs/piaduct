@@ -63,11 +63,17 @@ pi --version
      ],
      "defaultProvider": "piaduct",
      "defaultModel": "auto",
-     "defaultThinkingLevel": "high"
+     "defaultThinkingLevel": "high",
+     "retry": {
+       "enabled": true,
+       "maxRetries": 6,
+       "baseDelayMs": 2000,
+       "maxAgentDelayMs": 30000
+     }
    }
    ```
 
-   Keeping `"!~/.agents/skills/**"` prevents Pi from loading dozens of unrelated skills into every system prompt (*HarnessTax*).
+   Keeping `"!~/.agents/skills/**"` prevents Pi from loading dozens of unrelated skills into every system prompt (*HarnessTax*). Expanding `"retry"` widens transient backoff from Pi's `14s` default (`2+4+8s`) to `90s` (`2+4+8+16+30+30s`) for mobile/train connectivity; pair with `router.maxSameModelTransientRetries` (default `3`) in your profile JSON.
 
 4. **Launch & Sign In**:
 
@@ -87,7 +93,7 @@ pi --version
 ## Core Extensions & CLI Tools
 
 1. **Profile Isolation (`piaduct <profile>`)**: isolates `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, `ARTESIAN_CONFIG`, and JSON policy overlays (`~/.config/piaduct/profiles/<profile>.json`).
-2. **ToS-Safe Virtual Router (`extensions/router.ts`, `piaduct/auto`)**: keeps interactive human turns on your chosen primary provider, sticks to the active model across tool continuations to protect prompt caches, retries transient WebSocket drops once before failing over, and automatically routes non-human turns (`autonomous_wake` / `[Routine:codex]` / `[Routine:api]`) away from consumer OAuth tiers.
+2. **ToS-Safe Virtual Router (`extensions/router.ts`, `piaduct/auto`)**: keeps interactive human turns on your chosen primary provider, sticks to the active model across tool continuations to protect prompt caches, retries transient network/TLS/WebSocket drops on the same model (`maxSameModelTransientRetries`, default `3`) before failing over, and automatically routes non-human turns (`autonomous_wake` / `[Routine:codex]` / `[Routine:api]`) away from consumer OAuth tiers.
 3. **Bounded Subagents (`extensions/delegate.ts`)**: `delegate` tool & `/second-opinion` command with strict non-recursion (`PIADUCT_SUBAGENT=1`), configurable concurrency cap (`maxConcurrentDelegates`), explicit fail-honest `provider`/`model` overrides, and automatic host liveness reporting (`lib/hosts/`).
 4. **In-Process Shell Guard (`lib/shell-guard.ts`, `piaduct guard`)**: zero-subprocess command/path evaluator composed from active OS-platform rules (`darwin`/`linux`/`win32` — only the current OS loads at runtime) and Lego domain modules (`core`, `software-engineering`, `data-engineering`), supporting `en`/`ru` locales (`lib/i18n.ts`), `readonlyUsers` DB account allowlists, and `piaduct guard --harness claude|codex` parity.
 5. **OS-Native Resource Guard (`lib/platform/`, `lib/resource-guard.ts`)**: dynamically loads only the active OS backend (`darwin` XNU `sysctl`/`vm_stat`, `linux` `/proc` + PSI, or `win32`).

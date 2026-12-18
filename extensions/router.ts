@@ -26,12 +26,13 @@ export interface RouteCandidateResult {
   thinkingLevel: CandidateSpec["thinkingLevel"];
   model: unknown;
   nextTransientRetryKey?: string | null;
+  nextTransientRetryCount?: number;
 }
 
 const NON_TRANSIENT_ERROR_RE =
   /\b(?:400|401|403|404|413|422|429|529)\b|rate[\s_-]*limit|quota|exhausted|insufficient|unauthorized|forbidden|invalid(?:[\s_-]+(?:api|model|request|argument))?|context[\s_-]*(?:length|window)|overloaded/i;
 const TRANSIENT_TRANSPORT_ERROR_RE =
-  /\b1012\b|service restart|websocket\s+closed|econnreset|etimedout|epipe|econnrefused|socket hang up|fetch failed|bad gateway|service unavailable|gateway timeout|\b50[234]\b/i;
+  /\b1012\b|service restart|websocket\s+closed|econnreset|etimedout|epipe|econnrefused|socket hang up|fetch failed|connect\s+timeout|und_err_connect_timeout|client network socket disconnected|tls\s+connection|bad gateway|service unavailable|gateway timeout|\b50[234]\b/i;
 
 /** Returns true only for transient transport drops (e.g. WebSocket 1012), never quota/auth/4xx errors. */
 export function isTransientTransportError(errorMessage?: string): boolean {
@@ -488,6 +489,7 @@ export function selectRoute(params: {
   failed?: { model: { provider?: string; id?: string }; thinkingLevel?: string; message?: { errorMessage?: string } };
   failedErrorMessage?: string;
   previousTransientRetryKey?: string | null;
+  previousTransientRetryCount?: number;
   registry: MinimalModelRegistry;
   config: PiaductProfileConfig;
 }): RouteCandidateResult {
@@ -500,6 +502,7 @@ export function selectRoute(params: {
     failed,
     failedErrorMessage,
     previousTransientRetryKey = null,
+    previousTransientRetryCount,
     registry,
     config,
   } = params;
@@ -528,6 +531,7 @@ export function selectRoute(params: {
         thinkingLevel: (previous.thinkingLevel as CandidateSpec["thinkingLevel"]) || "medium",
         model: previous.model,
         nextTransientRetryKey: null,
+        nextTransientRetryCount: 0,
       };
     }
   }
@@ -556,19 +560,24 @@ export function selectRoute(params: {
     return undefined;
   };
 
-  // On the first transient transport drop (e.g. WebSocket 1012 Service Restart), retry the same
-  // compliant model once before falling back to secondary candidates such as gpt-6.1-terra.
+  // Retry the same compliant model up to `maxSameModelTransientRetries` (default 3) on transient
+  // network/TLS/timeout drops to protect prompt caches across short cellular/Wi-Fi handoffs before failing over.
+  const maxSameModelRetries = Math.min(10, Math.max(0, config.router?.maxSameModelTransientRetries ?? 3));
   const errMsg = failedErrorMessage ?? failed?.message?.errorMessage;
   const isTransient = reason === "retry" && Boolean(failedKey) && isTransientTransportError(errMsg);
-  const retrySameOnce = isTransient && previousTransientRetryKey !== failedKey;
+  const prevCount =
+    failedKey && previousTransientRetryKey === failedKey ? (previousTransientRetryCount ?? 1) : 0;
+  const retrySameModel = isTransient && prevCount < maxSameModelRetries;
 
-  if (retrySameOnce) {
+  if (retrySameModel) {
     const pickedTransient = tryList(false);
     if (pickedTransient) {
       const pickedKey = `${pickedTransient.provider}/${pickedTransient.modelId}`;
+      const keptSame = pickedKey === failedKey;
       return {
         ...pickedTransient,
-        nextTransientRetryKey: pickedKey === failedKey ? failedKey : null,
+        nextTransientRetryKey: keptSame ? failedKey : null,
+        nextTransientRetryCount: keptSame ? prevCount + 1 : 0,
       };
     }
   }
@@ -579,6 +588,7 @@ export function selectRoute(params: {
     return {
       ...picked,
       nextTransientRetryKey: null,
+      nextTransientRetryCount: 0,
     };
   }
 
@@ -595,6 +605,7 @@ export function selectRoute(params: {
           thinkingLevel: "medium",
           model: m,
           nextTransientRetryKey: null,
+          nextTransientRetryCount: 0,
         };
       }
     }
@@ -732,8 +743,11 @@ export function registerPiaductRouter(
         }
       }
 
-      const prevState = request.state as { lastTransientRetryKey?: string | null } | undefined;
+      const prevState = request.state as
+        | { lastTransientRetryKey?: string | null; lastTransientRetryCount?: number }
+        | undefined;
       const prevRetryKey = prevState?.lastTransientRetryKey ?? null;
+      const prevRetryCount = prevState?.lastTransientRetryCount ?? (prevRetryKey ? 1 : 0);
       const picked = selectRoute({
         mode: routeMode,
         reason: request.reason,
@@ -743,15 +757,19 @@ export function registerPiaductRouter(
         failed: request.failed as any,
         failedErrorMessage: (request.failed as any)?.message?.errorMessage,
         previousTransientRetryKey: prevRetryKey,
+        previousTransientRetryCount: prevRetryCount,
         registry: ctx.modelRegistry as MinimalModelRegistry,
         config: cfg,
       });
       if (turnCtx) turnCtx.lastProvider = picked.provider;
       const nextRetryKey = picked.nextTransientRetryKey ?? null;
+      const nextRetryCount = picked.nextTransientRetryCount ?? (nextRetryKey ? 1 : 0);
       return {
         model: picked.model as any,
         thinkingLevel: picked.thinkingLevel,
-        ...(nextRetryKey !== prevRetryKey ? { state: { lastTransientRetryKey: nextRetryKey } } : {}),
+        ...(nextRetryKey !== prevRetryKey || nextRetryCount !== prevRetryCount
+          ? { state: { lastTransientRetryKey: nextRetryKey, lastTransientRetryCount: nextRetryCount } }
+          : {}),
       };
     },
   });

@@ -729,15 +729,24 @@ test("orchestrator mode keeps human turns on Google, injects orchestrator guidel
   assert.equal(gWake.length, 0);
 });
 
-test("transient transport drop (e.g. WebSocket 1012) retries same model once before downgrading and honors ToS", async () => {
+test("transient transport drops (1012, ECONNRESET, Connect Timeout) retry same model up to N times before failover and honor ToS", async () => {
   const { registerPiaductRouter } = await import("../extensions/router.ts");
 
   assert.equal(isTransientTransportError("WebSocket closed with code 1012 (Service Restart)"), true);
-  assert.equal(isTransientTransportError("read ECONNRESET"), true);
-  assert.equal(isTransientTransportError("TypeError: fetch failed"), true);
+  assert.equal(
+    isTransientTransportError(
+      "fetch failed: Client network socket disconnected before secure TLS connection was established (ECONNRESET)",
+    ),
+    true,
+  );
+  assert.equal(
+    isTransientTransportError("fetch failed: Connect Timeout Error (UND_ERR_CONNECT_TIMEOUT)"),
+    true,
+  );
   assert.equal(isTransientTransportError("429 quota exceeded"), false);
   assert.equal(isTransientTransportError("401 Unauthorized"), false);
   assert.equal(isTransientTransportError("529 overloaded_error"), false);
+  assert.equal(isTransientTransportError("429 Connect Timeout Error"), false);
 
   const cfg = defaultProfileConfig("transient-test", "personal");
   const reg = makeRegistry(
@@ -750,26 +759,57 @@ test("transient transport drop (e.g. WebSocket 1012) retries same model once bef
     new Set(["google-ai-ultra", "openai-codex", "google"]),
   );
 
-  // 1) First 1012 drop on gpt-6.2-sol during autonomous wake keeps gpt-6.2-sol instead of dropping to gpt-6.1-terra.
-  const retry1 = selectRoute({
+  // 1) Default maxSameModelTransientRetries=3: retries 1..3 keep gpt-6.2-sol, retry 4 fails over to gpt-6.1-terra.
+  let prevKey = null;
+  let prevCount = 0;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const res = selectRoute({
+      mode: "codex",
+      reason: "retry",
+      turnSource: "autonomous_wake",
+      virtualThinking: "high",
+      failed: {
+        model: { provider: "openai-codex", id: "gpt-6.2-sol" },
+        message: {
+          errorMessage:
+            "fetch failed: Client network socket disconnected before secure TLS connection was established (ECONNRESET)",
+        },
+      },
+      previousTransientRetryKey: prevKey,
+      previousTransientRetryCount: prevCount,
+      registry: reg,
+      config: cfg,
+    });
+    assert.equal(res.provider, "openai-codex");
+    assert.equal(res.modelId, "gpt-6.2-sol");
+    assert.equal(res.nextTransientRetryKey, "openai-codex/gpt-6.2-sol");
+    assert.equal(res.nextTransientRetryCount, attempt);
+    prevKey = res.nextTransientRetryKey;
+    prevCount = res.nextTransientRetryCount;
+  }
+
+  const failover4 = selectRoute({
     mode: "codex",
     reason: "retry",
     turnSource: "autonomous_wake",
     virtualThinking: "high",
     failed: {
       model: { provider: "openai-codex", id: "gpt-6.2-sol" },
-      message: { errorMessage: "WebSocket closed with code 1012 (Service Restart)" },
+      message: { errorMessage: "fetch failed: Connect Timeout Error (UND_ERR_CONNECT_TIMEOUT)" },
     },
-    previousTransientRetryKey: null,
+    previousTransientRetryKey: prevKey,
+    previousTransientRetryCount: prevCount,
     registry: reg,
     config: cfg,
   });
-  assert.equal(retry1.provider, "openai-codex");
-  assert.equal(retry1.modelId, "gpt-6.2-sol");
-  assert.equal(retry1.nextTransientRetryKey, "openai-codex/gpt-6.2-sol");
+  assert.equal(failover4.provider, "openai-codex");
+  assert.equal(failover4.modelId, "gpt-6.1-terra");
+  assert.equal(failover4.nextTransientRetryKey, null);
+  assert.equal(failover4.nextTransientRetryCount, 0);
 
-  // 2) Second consecutive 1012 drop downgrades to gpt-6.1-terra and clears transient state.
-  const retry2 = selectRoute({
+  // Custom maxSameModelTransientRetries=2 stops same-model retries after 2nd attempt.
+  const cfg2 = { ...cfg, router: { ...cfg.router, maxSameModelTransientRetries: 2 } };
+  const customRetry3 = selectRoute({
     mode: "codex",
     reason: "retry",
     turnSource: "autonomous_wake",
@@ -779,31 +819,33 @@ test("transient transport drop (e.g. WebSocket 1012) retries same model once bef
       message: { errorMessage: "WebSocket closed with code 1012 (Service Restart)" },
     },
     previousTransientRetryKey: "openai-codex/gpt-6.2-sol",
+    previousTransientRetryCount: 2,
     registry: reg,
-    config: cfg,
+    config: cfg2,
   });
-  assert.equal(retry2.provider, "openai-codex");
-  assert.equal(retry2.modelId, "gpt-6.1-terra");
-  assert.equal(retry2.nextTransientRetryKey, null);
+  assert.equal(customRetry3.modelId, "gpt-6.1-terra");
 
-  // 3) Non-transient 429 quota error downgrades immediately on first retry.
-  const quotaRetry = selectRoute({
-    mode: "codex",
-    reason: "retry",
-    turnSource: "autonomous_wake",
-    virtualThinking: "high",
-    failed: {
-      model: { provider: "openai-codex", id: "gpt-6.2-sol" },
-      message: { errorMessage: "429 Too Many Requests: quota exceeded" },
-    },
-    previousTransientRetryKey: null,
-    registry: reg,
-    config: cfg,
-  });
-  assert.equal(quotaRetry.modelId, "gpt-6.1-terra");
-  assert.equal(quotaRetry.nextTransientRetryKey, null);
+  // Non-transient 429/401/529 fail over immediately on first retry (0 same-model repeats).
+  for (const errText of ["429 Too Many Requests: quota exceeded", "401 Unauthorized", "529 overloaded_error"]) {
+    const immediate = selectRoute({
+      mode: "codex",
+      reason: "retry",
+      turnSource: "autonomous_wake",
+      virtualThinking: "high",
+      failed: {
+        model: { provider: "openai-codex", id: "gpt-6.2-sol" },
+        message: { errorMessage: errText },
+      },
+      previousTransientRetryKey: null,
+      previousTransientRetryCount: 0,
+      registry: reg,
+      config: cfg,
+    });
+    assert.equal(immediate.modelId, "gpt-6.1-terra");
+    assert.equal(immediate.nextTransientRetryKey, null);
+  }
 
-  // 4) Runtime virtual model wrapper stores lastTransientRetryKey only when it changes and clears after next turn.
+  // Runtime virtual model wrapper stores { lastTransientRetryKey, lastTransientRetryCount } across retries 1..4.
   let registeredVirtual = null;
   registerPiaductRouter(
     {
@@ -819,35 +861,42 @@ test("transient transport drop (e.g. WebSocket 1012) retries same model once bef
   );
   const ctx = { modelRegistry: reg };
   const wakeMsgs = [{ role: "user", content: "──── From: Chief of Staff ────\nReview MR" }];
-  const r1 = await registeredVirtual.route(
-    {
-      reason: "retry",
-      thinkingLevel: "high",
-      messages: wakeMsgs,
-      failed: {
-        model: { provider: "openai-codex", id: "gpt-6.2-sol" },
-        message: { errorMessage: "WebSocket closed 1012 Service Restart" },
+  let state;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const r = await registeredVirtual.route(
+      {
+        reason: "retry",
+        thinkingLevel: "high",
+        messages: wakeMsgs,
+        failed: {
+          model: { provider: "openai-codex", id: "gpt-6.2-sol" },
+          message: { errorMessage: "fetch failed: Connect Timeout Error (UND_ERR_CONNECT_TIMEOUT)" },
+        },
+        state,
       },
-      state: undefined,
-    },
-    ctx,
-  );
-  assert.equal(r1.model.id, "gpt-6.2-sol");
-  assert.deepEqual(r1.state, { lastTransientRetryKey: "openai-codex/gpt-6.2-sol" });
+      ctx,
+    );
+    assert.equal(r.model.id, "gpt-6.2-sol");
+    assert.deepEqual(r.state, {
+      lastTransientRetryKey: "openai-codex/gpt-6.2-sol",
+      lastTransientRetryCount: attempt,
+    });
+    state = r.state;
+  }
 
-  const r2 = await registeredVirtual.route(
+  const rFailover = await registeredVirtual.route(
     {
       reason: "retry",
       thinkingLevel: "high",
       messages: wakeMsgs,
       failed: {
         model: { provider: "openai-codex", id: "gpt-6.2-sol" },
-        message: { errorMessage: "WebSocket closed 1012 Service Restart" },
+        message: { errorMessage: "fetch failed: Connect Timeout Error (UND_ERR_CONNECT_TIMEOUT)" },
       },
-      state: r1.state,
+      state,
     },
     ctx,
   );
-  assert.equal(r2.model.id, "gpt-6.1-terra");
-  assert.deepEqual(r2.state, { lastTransientRetryKey: null });
+  assert.equal(rFailover.model.id, "gpt-6.1-terra");
+  assert.deepEqual(rFailover.state, { lastTransientRetryKey: null, lastTransientRetryCount: 0 });
 });
