@@ -743,6 +743,10 @@ test("transient transport drops (1012, ECONNRESET, Connect Timeout) retry same m
     isTransientTransportError("fetch failed: Connect Timeout Error (UND_ERR_CONNECT_TIMEOUT)"),
     true,
   );
+  assert.equal(
+    isTransientTransportError("fetch failed: other side closed (UND_ERR_SOCKET)"),
+    true,
+  );
   assert.equal(isTransientTransportError("429 quota exceeded"), false);
   assert.equal(isTransientTransportError("401 Unauthorized"), false);
   assert.equal(isTransientTransportError("529 overloaded_error"), false);
