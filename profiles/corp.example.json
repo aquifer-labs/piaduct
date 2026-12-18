@@ -18,7 +18,9 @@
     "judgeProvider": "openai-codex",
     "judgeModel": "gpt-6.3-astra",
     "localProvider": "lmstudio",
-    "localModel": "gemma-4-e4b-it"
+    "localModel": "gemma-4-e4b-it",
+    "maxSameModelTransientRetries": 3,
+    "maxStreamRecoveryRetries": 2
   },
   "protectedPaths": [],
   "blockRouteChange": false,
