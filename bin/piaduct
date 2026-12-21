@@ -8,6 +8,7 @@ Usage:
   piaduct <profile> [pi args...]
   piaduct guard [--harness claude|codex] [--profile <name>] [--locale en|ru]
   piaduct skills <audit|sync> [options]
+  piaduct resources [--check] [--mode heavy|worker] [--json] [--max-rss-gib N] [--min-free N] [--no-wait]
 
 Launches Pi with an isolated profile directory (PI_CODING_AGENT_DIR),
 session store, Piaduct profile policy, and Artesian config.
@@ -40,6 +41,16 @@ if [ "$1" = "skills" ]; then
     exit 127
   fi
   exec "$NODE_EXEC" "$CMD_DIR/lib/skills-audit.ts" "$@"
+fi
+
+if [ "$1" = "resources" ]; then
+  shift
+  NODE_EXEC="${NODE_BIN:-$(command -v node || true)}"
+  if [ -z "$NODE_EXEC" ] || [ ! -x "$NODE_EXEC" ]; then
+    echo "piaduct resources: node binary not found" >&2
+    exit 127
+  fi
+  exec "$NODE_EXEC" "$CMD_DIR/lib/resource-cli.ts" "$@"
 fi
 
 PROFILE="$1"

@@ -47,16 +47,68 @@ test("parseDarwinMemoryStats uses XNU pressure level, reclaimable RAM, and agent
   // Safari is NOT an agent tree
   assert.equal(snap.agentRssBytes, (409600 + 1048576) * 1024);
 
+  // Kernel kern.memorystatus_level overrides raw vm_stat fallback to match macOS memory_pressure.
+  const kernelSnap = parseDarwinMemoryStats({
+    pressureRaw: "2\n",
+    memsizeRaw: String(24 * GIB),
+    swapusageRaw: "total = 4096.00M  used = 3410.00M  free = 686.00M  (encrypted)",
+    vmStatRaw: SAMPLE_VM_STAT,
+    memorystatusLevelRaw: "40\n",
+    psRaw,
+  });
+  assert.equal(kernelSnap.availablePercent, 40);
+  assert.equal(kernelSnap.pressureLevel, 2);
+
   const ok = evaluateResourceAdmission({ snapshot: snap, swapoutsDelta: 0 });
   assert.equal(ok.safe, true);
   assert.equal(ok.swapMode, "idle_1g_2g");
 
-  const warnBlocked = evaluateResourceAdmission({
-    snapshot: { ...snap, pressureLevel: 2 },
+  // XNU WARN (level=2) with healthy RAM and zero fresh swapouts passes admission.
+  const warnAllowed = evaluateResourceAdmission({
+    snapshot: kernelSnap,
     swapoutsDelta: 0,
   });
-  assert.equal(warnBlocked.safe, false);
-  assert.equal(warnBlocked.reason, "pressure");
+  assert.equal(warnAllowed.safe, true);
+
+  // XNU WARN (level=2) with active swapouts fails closed.
+  const warnSwapBlocked = evaluateResourceAdmission({
+    snapshot: kernelSnap,
+    swapoutsDelta: 3,
+  });
+  assert.equal(warnSwapBlocked.safe, false);
+  assert.equal(warnSwapBlocked.reason, "active_swapouts");
+
+  // XNU CRITICAL (level=4) always hard-blocks.
+  const critBlocked = evaluateResourceAdmission({
+    snapshot: { ...snap, pressureLevel: 4 },
+    swapoutsDelta: 0,
+  });
+  assert.equal(critBlocked.safe, false);
+  assert.equal(critBlocked.reason, "pressure");
+
+  // Worker mode uses a lighter 10% floor.
+  const workerOk = evaluateResourceAdmission({
+    snapshot: { ...snap, availablePercent: 12 },
+    mode: "worker",
+    swapoutsDelta: 0,
+  });
+  assert.equal(workerOk.safe, true);
+  const workerBlocked = evaluateResourceAdmission({
+    snapshot: { ...snap, availablePercent: 8 },
+    mode: "worker",
+    swapoutsDelta: 0,
+  });
+  assert.equal(workerBlocked.safe, false);
+  assert.equal(workerBlocked.reason, "low_free");
+
+  // Heavy mode raises floor to 25% when swap exceeds 16 GiB.
+  const extremeSwapBlocked = evaluateResourceAdmission({
+    snapshot: { ...snap, swapUsedBytes: 17 * GIB, availablePercent: 20 },
+    mode: "heavy",
+    swapoutsDelta: 0,
+  });
+  assert.equal(extremeSwapBlocked.safe, false);
+  assert.equal(extremeSwapBlocked.reason, "low_free");
 
   const swapoutBlocked = evaluateResourceAdmission({
     snapshot: snap,
@@ -72,9 +124,63 @@ test("parseDarwinMemoryStats uses XNU pressure level, reclaimable RAM, and agent
   assert.equal(rssBlocked.safe, false);
   assert.equal(rssBlocked.reason, "agent_rss");
 
-  const ruMsg = formatResourceReport(warnBlocked, "ru");
+  const ruMsg = formatResourceReport(critBlocked, "ru");
   assert.match(ruMsg, /БЛОК/);
   assert.match(ruMsg, /давление памяти ОС/);
+});
+
+test("resource-cli evaluates stability checks and emits compatible JSON", async () => {
+  const { parseResourceCliArgs, runResourceCheck } = await import("../lib/resource-cli.ts");
+  const args = parseResourceCliArgs(["--check", "--mode", "heavy", "--json"]);
+  let calls = 0;
+  const { result } = runResourceCheck(args, {
+    sleep: () => {},
+    sample: () => {
+      calls++;
+      return {
+        platform: "darwin",
+        totalBytes: 24 * GIB,
+        availableBytes: Math.round(0.4 * 24 * GIB),
+        availablePercent: 40,
+        pressureLevel: 2,
+        swapUsedBytes: 3.3 * GIB,
+        swapTotalBytes: 4 * GIB,
+        compressedBytes: 9 * GIB,
+        swapouts: 1000,
+        pageouts: 10,
+        agentRssBytes: 4 * GIB,
+        agentCount: 10,
+      };
+    },
+  });
+  assert.equal(calls, 3);
+  assert.equal(result.safe, true);
+  assert.equal(result.free_percent, 40);
+  assert.equal(result.available_percent, 40);
+  assert.equal(result.pressure_level, 2);
+  assert.equal(result.swap_mode, "stable_4s");
+  assert.equal(result.swapouts_delta, 0);
+
+  const workerArgs = parseResourceCliArgs(["--check", "--mode", "worker", "--json"]);
+  const wRes = runResourceCheck(workerArgs, {
+    sleep: () => { throw new Error("worker mode must not sleep"); },
+    sample: () => ({
+      platform: "darwin",
+      totalBytes: 24 * GIB,
+      availableBytes: Math.round(0.12 * 24 * GIB),
+      availablePercent: 12,
+      pressureLevel: 2,
+      swapUsedBytes: 3 * GIB,
+      swapTotalBytes: 4 * GIB,
+      compressedBytes: 8 * GIB,
+      swapouts: 1000,
+      pageouts: 10,
+      agentRssBytes: 4 * GIB,
+      agentCount: 10,
+    }),
+  });
+  assert.equal(wRes.result.safe, true);
+  assert.equal(wRes.result.mode, "worker");
 });
 
 test("parseLinuxMemoryStats parses /proc/meminfo, PSI memory pressure, and /proc/vmstat", () => {

@@ -12,6 +12,8 @@ import {
 
 export { computeAgentTreeRss, GIB, MIB, type OsMemorySnapshot, type OsPressureLevel };
 
+export type ResourceAdmissionMode = "heavy" | "worker";
+
 export interface ResourceAdmissionDecision {
   safe: boolean;
   reason?: string;
@@ -26,27 +28,40 @@ export function collectOsMemorySnapshot(): OsMemorySnapshot {
 
 /**
  * Evaluate OS-native resource admission using VM pressure + agent RSS + active swap-out delta.
- * Static idle swap alone never blocks when OS pressure is normal (`1`) and `swapoutsDelta === 0`.
+ * Static idle swap and XNU WARN (level=2) alone do not block when pressure < 4 (CRITICAL) and `swapoutsDelta === 0`.
  */
 export function evaluateResourceAdmission(params: {
   snapshot: OsMemorySnapshot;
+  mode?: ResourceAdmissionMode;
+  strictWarn?: boolean;
   swapoutsDelta?: number;
   maxAgentRssBytes?: number;
   minAvailablePercent?: number;
 }): ResourceAdmissionDecision {
   const {
     snapshot,
+    mode = "heavy",
+    strictWarn = false,
     swapoutsDelta = 0,
     maxAgentRssBytes = 12 * GIB,
-    minAvailablePercent = snapshot.platform === "darwin" ? 15 : 25,
   } = params;
+
+  const defaultMinFree =
+    mode === "worker"
+      ? 10
+      : snapshot.swapUsedBytes > 16 * GIB
+        ? 25
+        : snapshot.platform === "darwin"
+          ? 15
+          : 20;
+  const minAvailablePercent = params.minAvailablePercent ?? defaultMinFree;
 
   let swapMode = "below_1g";
   if (snapshot.swapUsedBytes > 16 * GIB) swapMode = "above_16g";
   else if (snapshot.swapUsedBytes > 2 * GIB) swapMode = "idle_2g_16g";
   else if (snapshot.swapUsedBytes > GIB) swapMode = "idle_1g_2g";
 
-  if (snapshot.pressureLevel >= 2) {
+  if (snapshot.pressureLevel >= 4 || (strictWarn && snapshot.pressureLevel >= 2)) {
     return { safe: false, reason: "pressure", swapMode, snapshot };
   }
   if (snapshot.availablePercent < minAvailablePercent) {

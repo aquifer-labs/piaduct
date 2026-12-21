@@ -22,12 +22,13 @@ function parseUnitToBytes(val: string, unit: string): number {
   return Math.round(n);
 }
 
-/** Pure parser for macOS `sysctl kern.memorystatus_vm_pressure_level hw.memsize vm.swapusage` + `vm_stat`. */
+/** Pure parser for macOS `sysctl kern.memorystatus_vm_pressure_level hw.memsize vm.swapusage kern.memorystatus_level` + `vm_stat`. */
 export function parseDarwinMemoryStats(params: {
   pressureRaw: string;
   memsizeRaw: string;
   swapusageRaw: string;
   vmStatRaw: string;
+  memorystatusLevelRaw?: string;
   psRaw?: string;
 }): OsMemorySnapshot {
   const pNum = Number(params.pressureRaw.trim());
@@ -55,12 +56,22 @@ export function parseDarwinMemoryStats(params: {
   const swapouts = readPages("Swapouts");
   const pageouts = readPages("Pageouts");
 
-  const availableBytes = Math.min(
+  const levelRaw = params.memorystatusLevelRaw?.trim();
+  const parsedLevel = levelRaw ? Number(levelRaw) : Number.NaN;
+  const hasKernelLevel =
+    Number.isFinite(parsedLevel) && parsedLevel >= 0 && parsedLevel <= 100;
+
+  const fallbackAvailableBytes = Math.min(
     totalBytes,
     (freePages + inactivePages + specPages + purgePages) * pageSize,
   );
+  const availablePercent = hasKernelLevel
+    ? Math.round(parsedLevel)
+    : Math.round((fallbackAvailableBytes / totalBytes) * 100);
+  const availableBytes = hasKernelLevel
+    ? Math.round((availablePercent / 100) * totalBytes)
+    : fallbackAvailableBytes;
   const compressedBytes = compPages * pageSize;
-  const availablePercent = Math.round((availableBytes / totalBytes) * 100);
   const psRes = params.psRaw ? computeAgentTreeRss(params.psRaw) : { rssBytes: 0, count: 0 };
 
   return {
@@ -93,12 +104,28 @@ function collectDarwinMemorySnapshot(): OsMemorySnapshot {
       encoding: "utf8",
       timeout: 1500,
     });
+    let memorystatusLevelRaw: string | undefined;
+    try {
+      memorystatusLevelRaw = execFileSync("/usr/sbin/sysctl", ["-n", "kern.memorystatus_level"], {
+        encoding: "utf8",
+        timeout: 1500,
+      });
+    } catch {
+      memorystatusLevelRaw = undefined;
+    }
     const vmStatRaw = execFileSync("/usr/bin/vm_stat", [], { encoding: "utf8", timeout: 1500 });
     const psRaw = execFileSync("/bin/ps", ["-axo", "pid=,ppid=,rss=,comm="], {
       encoding: "utf8",
       timeout: 2000,
     });
-    return parseDarwinMemoryStats({ pressureRaw, memsizeRaw, swapusageRaw, vmStatRaw, psRaw });
+    return parseDarwinMemoryStats({
+      pressureRaw,
+      memsizeRaw,
+      swapusageRaw,
+      vmStatRaw,
+      memorystatusLevelRaw,
+      psRaw,
+    });
   } catch {
     return collectGenericOsMemorySnapshot("darwin");
   }
