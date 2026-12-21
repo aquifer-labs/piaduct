@@ -34,6 +34,25 @@ const LOCAL_MEMORY_TOKEN_RE = /(?:^|[\s"'=<>|])([^\s"'`<>|;]*(?:MEMORY\.md|memor
 const LOCAL_MEMORY_BLOCK_REASON =
   "Blocked by Piaduct guardrail: writing to local MEMORY.md or memory/*.md is disabled because Artesian is the single memory store. Persist durable facts via Artesian (memory.store) instead.";
 
+const BENIGN_REDIRECT_RE = /\b[0-9]*>&[0-9]+\b|\b[0-9]*>\s*\/dev\/null\b|&>\s*\/dev\/null\b/g;
+
+/** True when any command segment actually mutates a local MEMORY.md or memory/*.md target. */
+export function commandWritesLocalMemory(cmd: string, allowList: readonly string[] = []): boolean {
+  const segments = cmd.split(/&&|\|\||;|\r?\n/);
+  for (const rawSeg of segments) {
+    const cleaned = rawSeg.replace(BENIGN_REDIRECT_RE, " ");
+    if (!BASH_WRITE_OP_RE.test(cleaned)) continue;
+    const re = new RegExp(LOCAL_MEMORY_TOKEN_RE.source, "gi");
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(cleaned)) !== null) {
+      if (isLocalMemoryTarget(match[1], allowList)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function isAllowListedMemoryTarget(normPath: string, allowList: readonly string[]): boolean {
   const base = path.posix.basename(normPath);
   for (const raw of allowList) {
@@ -236,14 +255,8 @@ export function evaluateToolCall(params: {
       }
     }
 
-    if (config.blockLocalMemoryWrites && BASH_WRITE_OP_RE.test(cmd)) {
-      const re = new RegExp(LOCAL_MEMORY_TOKEN_RE.source, "gi");
-      let match: RegExpExecArray | null;
-      while ((match = re.exec(cmd)) !== null) {
-        if (isLocalMemoryTarget(match[1], config.allowLocalMemoryFiles)) {
-          return { block: true, reason: LOCAL_MEMORY_BLOCK_REASON, terminate: false };
-        }
-      }
+    if (config.blockLocalMemoryWrites && commandWritesLocalMemory(cmd, config.allowLocalMemoryFiles)) {
+      return { block: true, reason: LOCAL_MEMORY_BLOCK_REASON, terminate: false };
     }
 
     for (const rule of denyRules) {

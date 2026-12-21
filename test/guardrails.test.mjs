@@ -479,6 +479,28 @@ test("blockLocalMemoryWrites blocks MEMORY.md and memory/*.md mutations while al
     const a = evaluateToolCall({ toolName: "write", input: { path: p }, config: cfg, denyRules: [] });
     assert.equal(a.block, false, `Expected allowlisted file to pass: ${p}`);
   }
+
+  // Multiline read-only command with benign redirections on another segment must pass
+  const multiRead = [
+    "rg -n -C 5 'foo' '/tmp/bots/chief/memory/journal/2026-12.md'",
+    "mycli get '//path/to/table/@' --format json 2>&1 | jq '{owner}' 2>/dev/null || true",
+  ].join("\n");
+  assert.equal(
+    evaluateToolCall({ toolName: "bash", input: { command: multiRead }, config: cfg, denyRules: [] }).block,
+    false,
+  );
+  assert.equal(
+    evaluateToolCall({ toolName: "bash", input: { command: "cat MEMORY.md 2>/dev/null" }, config: cfg, denyRules: [] }).block,
+    false,
+  );
+  assert.equal(
+    evaluateToolCall({ toolName: "bash", input: { command: "echo 'note' >> memory/journal/2026-12.md" }, config: cfg, denyRules: [] }).block,
+    true,
+  );
+  assert.equal(
+    evaluateToolCall({ toolName: "bash", input: { command: "sed -i '' 's/a/b/' MEMORY.md" }, config: cfg, denyRules: [] }).block,
+    true,
+  );
 });
 
 test("runExternalPreToolHooks forwards scratchpad_dir and session_id from environment", () => {

@@ -22,10 +22,10 @@ Create an external profile overlay (e.g. `~/.config/piaduct/profiles/my-orca.jso
     "automationMode": "api",
     "primaryProvider": "google-ai-ultra",
     "primaryOrchestratorModel": "gemini-4-neon",
-    "primaryDailyModel": "gemini-4-hydrogen",
+    "primaryDailyModel": "gemini-4-helium",
     "primaryFastModel": "gemini-3.5-flash-lite",
     "apiProvider": "google",
-    "apiDailyModel": "gemini-4-hydrogen",
+    "apiDailyModel": "gemini-4-helium",
     "workerProvider": "openai-codex",
     "workerModel": "gpt-6.2-sol",
     "workerStructuredModel": "gpt-6.1-terra",
@@ -88,4 +88,24 @@ Orca closes quiet/completed chats automatically, but `orca workspace cleanup` ke
 orca orchestration worker-release <dispatchId>
 ```
 
-Keep bot `SOUL.md` `Needs you` prompts concise: post a 3–5 line summary + numbered options in chat alongside `orca bot item set --status needs_you` so owners can answer inline without opening the right-hand item drawer on every decision.
+Keep bot `SOUL.md` `Needs you` prompts concise: post a 3–5 line summary + numbered options in chat alongside `orca bot item set --status needs-you --ask ...` so owners can answer inline without opening the right-hand item drawer on every decision.
+
+## 6. Inline Choices (`ask_user_question`) vs Async Item Gates
+
+- During **interactive human turns**, Piaduct registers the `ask_user_question` tool (`extensions/ask-user.ts`), which calls `ctx.ui.select(...)` so clickable options render directly inline inside Orca's chat feed.
+- During **autonomous wakes or headless turns**, `ask_user_question` returns `{ answered: false, mode: "async_required" }` without blocking — fall back to Orca's async item gate (`orca bot item set <id> --status needs-you --comment '...' --ask '...' --option '...'`).
+
+## 7. Preventing Idle-Item Watchdog Loops
+
+Orca wakes coordinators whenever an item stays `in-progress` with no linked live `dispatch:<id>` worker. To avoid redundant bot pings and premature escalations:
+
+- When handing work to another bot (before a worker is linked), immediately set `--status waiting --note 'Waiting on bot:<Name>'`.
+- Move the item back to `in-progress` once the specialist links its worker via `--item <n>` / `orca bot item link <n> dispatch:<id>`.
+- If an idle-item watchdog wakes a coordinator while a bot reply is already pending, set `--status waiting` and answer `NO_REPLY`.
+
+## 8. Unified OS-Native Resource Checks (`piaduct resources`)
+
+Use `piaduct resources --check` as the single source of truth for laptop RAM/swap admission (never layer ad-hoc `30%` thresholds on top):
+
+- **Heavy builds / JVM / reviews**: `piaduct resources --check --mode heavy --json` (uses `kern.memorystatus_level >= 15%`, `>= 25%` above 16 GiB swap, XNU `pressure_level < 4`, and a short zero-`Swapouts` stability window when `pressure_level === 2` or swap > 1 GiB).
+- **Lightweight model workers**: `piaduct resources --check --mode worker --json` (fast single-shot check: `>= 10%` free, `pressure_level < 4`, `< 12 GiB` agent RSS).
