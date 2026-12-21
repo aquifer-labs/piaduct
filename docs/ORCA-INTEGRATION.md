@@ -80,13 +80,24 @@ piaduct guard --harness codex --profile my-orca
 
 Codex CLI then uses the exact same `lib/shell-guard.ts` ruleset and local rule overlays as your Pi bots, returning `permissionDecision: "deny"` on unsafe actions so headless workers cannot bypass approvals.
 
-## 5. Worker Release & Cleanup Hygiene
+## 5. Worker Release, Side-Chat Auto-Close & Cleanup Hygiene
 
-Orca closes quiet/completed chats automatically, but `orca workspace cleanup` keeps worktrees if an orchestration dispatch remains in `terminalState: "retained"`. After verifying a worker's result, coordinators should run:
+Orca's native `bot-finished-chat-close` engine has two auto-close paths for non-Home side chats (`--chat new`):
+
+- **`why: "task"` (immediate):** fires on turn finish / item close ONLY when the side chat owns at least one local `orca bot item` belonging to that bot and all items in that chat are `done` or `canceled` (with no owed replies, active workers, or newer human input). Closing the chat removes it from the active sidebar and `orca bot chats` while preserving full history under `--all`. Home Chat never auto-closes.
+- **`why: "quiet"` (7-day fallback):** applies to item-less side chats (swept every 24h after 7 idle days).
+
+To prevent sidebar and worktree buildup natively (without touching Orca's SQLite DB):
+
+1. **Reuse before `--chat new`:** omit `--chat` for quick 1-turn lookups (lands in Home Chat); run `orca bot chats --bot <name>` first and reuse `--chat <id>` for the same ticket, incident, or PR/MR. Reserve `--chat new` strictly for genuinely concurrent multi-step workstreams.
+2. **Track & close side-chat items:** specialists receiving a bounded job in a non-Home side chat should create one local item (`orca bot item add --title '<subject>' --status in-progress --done-means '<one-line>'`) and mark it done (`orca bot item done <id> --note '<result>'`) right after sending the final reply (or leave it `needs-you` if the owner still needs to review it). Never create disposable items in Home Chat.
+3. **Release settled workers:** `orca workspace cleanup` keeps worktrees if an orchestration dispatch remains in `terminalState: "retained"`. After verifying a worker's result, coordinators should run:
 
 ```bash
-orca orchestration worker-release <dispatchId>
+orca orchestration worker-release --dispatch <dispatchId>
 ```
+
+4. **Workspace Cleanup UI settings (`Settings -> Workspaces -> Workspace cleanup`):** set `Keep workspaces with` to `Uncommitted changes` (so gitignored build artifacts like `target/` or lockfiles do not pin finished worktrees indefinitely while uncommitted/unpushed work stays protected), and enable `Inactive` (e.g. `7` days) if you use non-GitHub git hosts where Orca's PR cache cannot detect merged branches. Manual deletion of historical chats (`Delete chat` context menu, optional `Don't ask again`) is intentionally owner-only in Orca's UI.
 
 Keep bot `SOUL.md` `Needs you` prompts concise: post a 3–5 line summary + numbered options in chat alongside `orca bot item set --status needs-you --ask ...` so owners can answer inline without opening the right-hand item drawer on every decision.
 
