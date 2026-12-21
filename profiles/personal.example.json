@@ -9,7 +9,7 @@
     "defaultMode": "google",
     "primaryProvider": "google-ai-ultra",
     "primaryOrchestratorModel": "gemini-4-neon",
-    "primaryDailyModel": "gemini-4-hydrogen",
+    "primaryDailyModel": "gemini-4-helium",
     "primaryFastModel": "gemini-3.5-flash-lite",
     "workerProvider": "openai-codex",
     "workerModel": "gpt-6.2-sol",

@@ -180,7 +180,7 @@ test("recordModelUsage and /quota-usage aggregate per-model tokens, cache hits, 
     );
     recordModelUsage(
       store,
-      { provider: "google", modelId: "gemini-4-hydrogen", input: 400, cacheRead: 0, output: 50, costUsd: 0.004 },
+      { provider: "google", modelId: "gemini-4-helium", input: 400, cacheRead: 0, output: 50, costUsd: 0.004 },
       "2026-12-01T09:00:00Z",
     );
 
@@ -192,10 +192,10 @@ test("recordModelUsage and /quota-usage aggregate per-model tokens, cache hits, 
     const weekRep = formatQuotaUsageReport({ store, window: "7d", nowMs });
     assert.match(weekRep, /gemini-4-neon/);
     assert.match(weekRep, /gpt-6\.2-sol.*est=\$0\.0120/);
-    assert.equal(weekRep.includes("gemini-4-hydrogen"), false);
+    assert.equal(weekRep.includes("gemini-4-helium"), false);
 
     const allRep = formatQuotaUsageReport({ store, window: "all", nowMs });
-    assert.match(allRep, /gemini-4-hydrogen/);
+    assert.match(allRep, /gemini-4-helium/);
 
     // Verify message_end hook and /quota-usage command persistence
     const handlers = new Map();

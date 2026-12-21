@@ -113,7 +113,7 @@ export function resolveWorkerTarget(
     isProviderAllowed(rawPrimary, config).allowed;
   const effectiveGoogleProvider = apiAllowed ? apiProvider : rawPrimary;
   const gNeon = r.primaryOrchestratorModel || r.primaryHeavyModel || "gemini-4-neon";
-  const gHydrogen = apiAllowed ? r.apiDailyModel || r.primaryDailyModel || "gemini-4-hydrogen" : r.primaryDailyModel || "gemini-4-hydrogen";
+  const gHelium = apiAllowed ? r.apiDailyModel || r.primaryDailyModel || "gemini-4-helium" : r.primaryDailyModel || "gemini-4-helium";
   const gFast = apiAllowed ? r.apiFastModel || r.primaryFastModel || "gemini-3.5-flash-lite" : r.primaryFastModel || "gemini-3.5-flash-lite";
   const allowGoogleWorker = apiAllowed || googleAllowed;
 
@@ -141,7 +141,7 @@ export function resolveWorkerTarget(
         ? {
             role,
             provider: effectiveGoogleProvider,
-            modelId: gHydrogen,
+            modelId: gHelium,
             thinkingLevel: thinkingOverride || "high",
             readOnly: false,
           }
@@ -551,7 +551,7 @@ export function registerPiaductDelegate(
     label: "Delegate to worker",
     description:
       "Delegate a focused, self-contained subtask to an isolated Pi worker subprocess on the Piaduct model grid: " +
-      "codex (gpt-6.2-sol code executor), google (gemini-4-hydrogen daily worker), structured (gpt-6.1-terra), " +
+      "codex (gpt-6.2-sol code executor), google (gemini-4-helium daily worker), structured (gpt-6.1-terra), " +
       "fast (flash-lite / gpt-6-luna), scout (read-only recon), review (read-only cross-vendor second opinion), or local (LM Studio). " +
       "Pass optional provider/model ONLY when a specific model is requested; Piaduct fails honestly instead of substituting another vendor if unavailable. " +
       "Workers inherit profile guardrails and never invoke gpt-6.3-astra.",

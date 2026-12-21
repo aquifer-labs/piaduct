@@ -329,7 +329,7 @@ export function buildCandidates(
   const r = config.router || {};
   const googleProvider = r.primaryProvider || "google-ai-ultra";
   const gNeon = r.primaryOrchestratorModel || r.primaryHeavyModel || "gemini-4-neon";
-  const gHydrogen = r.primaryDailyModel || "gemini-4-hydrogen";
+  const gHelium = r.primaryDailyModel || "gemini-4-helium";
   const gFast = r.primaryFastModel || "gemini-3.5-flash-lite";
 
   const workerProvider = r.workerProvider || "openai-codex";
@@ -339,7 +339,7 @@ export function buildCandidates(
 
   const apiProvider = r.apiProvider || "google";
   const aHeavy = r.apiHeavyModel || gNeon;
-  const aDaily = r.apiDailyModel || gHydrogen;
+  const aDaily = r.apiDailyModel || gHelium;
   const aFast = r.apiFastModel || gFast;
 
   const judgeProvider = r.judgeProvider || workerProvider;
@@ -439,31 +439,31 @@ export function buildCandidates(
       return [
         { provider: googleProvider, modelId: gNeon, thinkingLevel: "high" },
         { provider: workerProvider, modelId: wSol, thinkingLevel: codexThink },
-        { provider: googleProvider, modelId: gHydrogen, thinkingLevel: "high" },
+        { provider: googleProvider, modelId: gHelium, thinkingLevel: "high" },
         { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
       ];
     }
     if (level === "medium") {
       return [
         { provider: workerProvider, modelId: wSol, thinkingLevel: "high" },
-        { provider: googleProvider, modelId: gHydrogen, thinkingLevel: "high" },
+        { provider: googleProvider, modelId: gHelium, thinkingLevel: "high" },
         { provider: workerProvider, modelId: wTerra, thinkingLevel: "high" },
         { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
       ];
     }
     return [
-      { provider: googleProvider, modelId: gHydrogen, thinkingLevel: "medium" },
+      { provider: googleProvider, modelId: gHelium, thinkingLevel: "medium" },
       { provider: workerProvider, modelId: wTerra, thinkingLevel: "medium" },
       { provider: workerProvider, modelId: wLuna, thinkingLevel: "medium" },
       { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
     ];
   }
 
-  // Default: "google" (Neon High orchestrator/hard tasks, Hydrogen High daily driver, Flash-Lite triage, Codex executor failover)
+  // Default: "google" (Neon High orchestrator/hard tasks, Helium High daily driver, Flash-Lite triage, Codex executor failover)
   if (level === "low") {
     return [
       { provider: googleProvider, modelId: gFast, thinkingLevel: "low" },
-      { provider: googleProvider, modelId: gHydrogen, thinkingLevel: "low" },
+      { provider: googleProvider, modelId: gHelium, thinkingLevel: "low" },
       { provider: workerProvider, modelId: wLuna, thinkingLevel: "medium" },
       { provider: localProvider, modelId: localModel, thinkingLevel: "off" },
     ];
@@ -471,7 +471,7 @@ export function buildCandidates(
 
   if (level === "medium") {
     return [
-      { provider: googleProvider, modelId: gHydrogen, thinkingLevel: "high" },
+      { provider: googleProvider, modelId: gHelium, thinkingLevel: "high" },
       { provider: googleProvider, modelId: gNeon, thinkingLevel: "medium" },
       { provider: workerProvider, modelId: wSol, thinkingLevel: "high" },
       { provider: workerProvider, modelId: wTerra, thinkingLevel: "medium" },
@@ -481,7 +481,7 @@ export function buildCandidates(
 
   return [
     { provider: googleProvider, modelId: gNeon, thinkingLevel: "high" },
-    { provider: googleProvider, modelId: gHydrogen, thinkingLevel: "high" },
+    { provider: googleProvider, modelId: gHelium, thinkingLevel: "high" },
     { provider: workerProvider, modelId: wSol, thinkingLevel: level === "xhigh" ? "xhigh" : "high" },
     { provider: workerProvider, modelId: wTerra, thinkingLevel: "high" },
     { provider: localProvider, modelId: localModel, thinkingLevel: "off" },

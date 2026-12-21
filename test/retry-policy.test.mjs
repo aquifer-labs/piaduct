@@ -95,7 +95,7 @@ test("selectRoute & registerPiaductRouter enforce unified same-model vs cross-pr
   const reg = makeRegistry(
     [
       { provider: "google-ai-ultra", id: "gemini-4-neon" },
-      { provider: "google-ai-ultra", id: "gemini-4-hydrogen" },
+      { provider: "google-ai-ultra", id: "gemini-4-helium" },
       { provider: "openai-codex", id: "gpt-6.2-sol" },
       { provider: "openai-codex", id: "gpt-6.1-terra" },
     ],

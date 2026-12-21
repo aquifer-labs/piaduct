@@ -20,7 +20,7 @@ test("resolveWorkerTarget maps personal roles onto the Piaduct model grid", () =
 
   const google = resolveWorkerTarget("google", cfg);
   assert.equal(google.provider, "google-ai-ultra");
-  assert.equal(google.modelId, "gemini-4-hydrogen");
+  assert.equal(google.modelId, "gemini-4-helium");
   assert.equal(google.thinkingLevel, "high");
 
   const structured = resolveWorkerTarget("structured", cfg);
@@ -116,7 +116,7 @@ test("resolveWorkerTarget blocks consumer OAuth on non-human turns and routes cl
 
   const apiG = resolveWorkerTarget("google", cfg, undefined, "automation_api");
   assert.equal(apiG.provider, "google");
-  assert.equal(apiG.modelId, "gemini-4-hydrogen");
+  assert.equal(apiG.modelId, "gemini-4-helium");
 
   const apiScout = resolveWorkerTarget("scout", cfg, undefined, "automation_api");
   assert.equal(apiScout.provider, "google");

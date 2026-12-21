@@ -37,7 +37,7 @@ export function formatRoleMatrix(config: PiaductProfileConfig): string {
     ? `${primary}/${r.primaryOrchestratorModel || r.primaryHeavyModel || "gemini-4-neon"}:high`
     : `${workerProv}/${workerSol}:xhigh`;
   const daily = primaryAllowed
-    ? `${primary}/${r.primaryDailyModel || "gemini-4-hydrogen"}:high`
+    ? `${primary}/${r.primaryDailyModel || "gemini-4-helium"}:high`
     : `${workerProv}/${workerTerra}:high`;
   const executor = `${workerProv}/${workerSol}:high|xhigh`;
   const structured = `${workerProv}/${workerTerra}:high / ${workerLuna}:medium`;

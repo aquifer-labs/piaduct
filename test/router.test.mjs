@@ -37,10 +37,10 @@ function makeRegistry(models, authedProviders) {
 
 const SAMPLE_MODELS = [
   { provider: "google-ai-ultra", id: "gemini-4-neon" },
-  { provider: "google-ai-ultra", id: "gemini-4-hydrogen" },
+  { provider: "google-ai-ultra", id: "gemini-4-helium" },
   { provider: "google-ai-ultra", id: "gemini-3.5-flash-lite" },
   { provider: "google", id: "gemini-4-neon" },
-  { provider: "google", id: "gemini-4-hydrogen" },
+  { provider: "google", id: "gemini-4-helium" },
   { provider: "google", id: "gemini-3.5-flash-lite" },
   { provider: "antigravity", id: "gemini-4-neon" },
   { provider: "openai-codex", id: "gpt-6.3-astra" },
@@ -50,7 +50,7 @@ const SAMPLE_MODELS = [
   { provider: "lmstudio", id: "qwen3.5-9b" },
 ];
 
-test("google mode routes high->neon, medium->hydrogen:high, low->flash-lite (no carbon)", () => {
+test("google mode routes high->neon, medium->helium:high, low->flash-lite (no carbon)", () => {
   const cfg = defaultProfileConfig("personal", "personal");
   const reg = makeRegistry(SAMPLE_MODELS, new Set(["google-ai-ultra", "openai-codex", "lmstudio"]));
 
@@ -73,7 +73,7 @@ test("google mode routes high->neon, medium->hydrogen:high, low->flash-lite (no 
     config: cfg,
   });
   assert.equal(med.provider, "google-ai-ultra");
-  assert.equal(med.modelId, "gemini-4-hydrogen");
+  assert.equal(med.modelId, "gemini-4-helium");
   assert.equal(med.thinkingLevel, "high");
 
   const low = selectRoute({
@@ -210,7 +210,7 @@ test("continuation stays sticky on previous model to preserve prompt cache", () 
   assert.equal(cont.thinkingLevel, "xhigh");
 });
 
-test("retry fails over from neon to hydrogen and then gpt-6.2-sol; corp blocks google-ai-ultra", () => {
+test("retry fails over from neon to helium and then gpt-6.2-sol; corp blocks google-ai-ultra", () => {
   const cfg = defaultProfileConfig("personal", "personal");
   const reg = makeRegistry(SAMPLE_MODELS, new Set(["google-ai-ultra", "openai-codex", "lmstudio"]));
 
@@ -223,7 +223,7 @@ test("retry fails over from neon to hydrogen and then gpt-6.2-sol; corp blocks g
     config: cfg,
   });
   assert.equal(firstFailover.provider, "google-ai-ultra");
-  assert.equal(firstFailover.modelId, "gemini-4-hydrogen");
+  assert.equal(firstFailover.modelId, "gemini-4-helium");
 
   const corpCfg = defaultProfileConfig("corp", "corporate");
   const corpPicked = selectRoute({
@@ -349,7 +349,7 @@ test("autonomousWakeMode routes Orca wake envelopes to codex while keeping human
     config: cfg,
   });
   assert.equal(humanRoute.provider, "google-ai-ultra");
-  assert.equal(humanRoute.modelId, "gemini-4-hydrogen");
+  assert.equal(humanRoute.modelId, "gemini-4-helium");
 
   // Manual judge mode is never overridden by autonomousWakeMode.
   assert.equal(
@@ -427,7 +427,7 @@ test("automationMode routes routines to Paid API or Codex and selectRoute enforc
 
   const reg = makeRegistry(SAMPLE_MODELS, new Set(["google-ai-ultra", "google", "openai-codex"]));
 
-  // OpenBot scheduled routine -> automationMode ("api") -> Paid AI Studio API (google/gemini-4-hydrogen)
+  // OpenBot scheduled routine -> automationMode ("api") -> Paid AI Studio API (google/gemini-4-helium)
   const autoDecision = resolveTurnRouteDecision({
     activeMode: "google",
     prompt: "Execute one run of an existing OpenBot routine now.\nRoutine name: Brief\nRun type: scheduled run",
@@ -445,7 +445,7 @@ test("automationMode routes routines to Paid API or Codex and selectRoute enforc
     config: cfg,
   });
   assert.equal(apiRoute.provider, "google");
-  assert.equal(apiRoute.modelId, "gemini-4-hydrogen");
+  assert.equal(apiRoute.modelId, "gemini-4-helium");
 
   // Explicit [Routine:codex] overrides automationMode: "api"
   const codexRoutine = resolveTurnRouteDecision({
@@ -992,10 +992,10 @@ test("google-interactions mid-turn stream errors are annotated for retry and fai
   const fullReg = makeRegistry(
     [
       { provider: "google-ai-ultra", id: "gemini-4-neon" },
-      { provider: "google-ai-ultra", id: "gemini-4-hydrogen" },
+      { provider: "google-ai-ultra", id: "gemini-4-helium" },
       { provider: "openai-codex", id: "gpt-6.2-sol" },
       { provider: "openai-codex", id: "gpt-6.1-terra" },
-      { provider: "google", id: "gemini-4-hydrogen" },
+      { provider: "google", id: "gemini-4-helium" },
     ],
     new Set(["google-ai-ultra", "openai-codex", "google"]),
   );
@@ -1018,7 +1018,7 @@ test("google-interactions mid-turn stream errors are annotated for retry and fai
   const ultraOnlyReg = makeRegistry(
     [
       { provider: "google-ai-ultra", id: "gemini-4-neon" },
-      { provider: "google-ai-ultra", id: "gemini-4-hydrogen" },
+      { provider: "google-ai-ultra", id: "gemini-4-helium" },
     ],
     new Set(["google-ai-ultra"]),
   );
@@ -1035,7 +1035,7 @@ test("google-interactions mid-turn stream errors are annotated for retry and fai
     config: cfg,
   });
   assert.equal(sameProviderFallback.provider, "google-ai-ultra");
-  assert.equal(sameProviderFallback.modelId, "gemini-4-hydrogen");
+  assert.equal(sameProviderFallback.modelId, "gemini-4-helium");
 
   // 4) ToS fail-closed guard stays enforced on retry during autonomous wakes / automations.
   const wakeFailover = selectRoute({
@@ -1119,7 +1119,7 @@ test("google-interactions mid-turn stream errors are annotated for retry and fai
     },
     ctx,
   );
-  assert.equal(retry2.model.id, "gemini-4-hydrogen");
+  assert.equal(retry2.model.id, "gemini-4-helium");
   assert.notEqual(retry2.model.id, "gemini-4-neon");
 
   const retry3 = await registeredVirtual.route(
@@ -1128,7 +1128,7 @@ test("google-interactions mid-turn stream errors are annotated for retry and fai
       thinkingLevel: "high",
       messages: humanMsgs,
       failed: {
-        model: { provider: "google-ai-ultra", id: "gemini-4-hydrogen" },
+        model: { provider: "google-ai-ultra", id: "gemini-4-helium" },
         message: rawEof,
       },
     },
