@@ -4,11 +4,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parseDarwinMemoryStats } from "../lib/platform/darwin.ts";
 import { parseLinuxMemoryStats } from "../lib/platform/linux.ts";
+import { collectGenericOsMemorySnapshot } from "../lib/platform/types.ts";
+import { win32PlatformAdapter } from "../lib/platform/win32.ts";
 import {
   computeAgentTreeRss,
   evaluateResourceAdmission,
   formatResourceReport,
   GIB,
+  MIB,
 } from "../lib/resource-guard.ts";
 
 const SAMPLE_VM_STAT = `Mach Virtual Memory Statistics: (page size of 16384 bytes)
@@ -216,4 +219,49 @@ test("computeAgentTreeRss walks child descendants accurately", () => {
   const res = computeAgentTreeRss(psRaw);
   assert.equal(res.count, 3);
   assert.equal(res.rssBytes, 3500 * 1024);
+});
+
+test("win32 memory snapshot marks unsupported counters unavailable and reports Pi process RSS honestly", async () => {
+  const winSnap = win32PlatformAdapter.collectMemorySnapshot();
+  assert.equal(winSnap.platform, "win32");
+  assert.equal(winSnap.swapSupported, false);
+  assert.equal(winSnap.compressedSupported, false);
+  assert.equal(winSnap.agentRssScope, "process");
+  assert.equal(winSnap.agentCount, 1);
+  assert.ok(winSnap.agentRssBytes > 0);
+
+  const snap = collectGenericOsMemorySnapshot("win32", { processRssBytes: 150 * MIB });
+  const decision = evaluateResourceAdmission({ snapshot: snap, swapoutsDelta: 0 });
+  const enReport = formatResourceReport(decision, "en");
+  assert.match(enReport, /Swap: unavailable/);
+  assert.doesNotMatch(enReport, /Swap: 0\.00 \/ 0\.00 GiB/);
+  assert.doesNotMatch(enReport, /Compressor:/);
+  assert.match(enReport, /Pi process RSS: 0\.15 GiB \(current process only\)/);
+  assert.doesNotMatch(enReport, /Agent tree RSS: 0\.00 GiB \(0 procs\)/);
+
+  const ruReport = formatResourceReport(decision, "ru");
+  assert.match(ruReport, /Swap: недоступно/);
+  assert.match(ruReport, /Pi process RSS: 0\.15 GiB \(только текущий процесс\)/);
+
+  const noRssSnap = collectGenericOsMemorySnapshot("win32", { processRssBytes: 0 });
+  assert.equal(noRssSnap.agentRssScope, "unavailable");
+  assert.equal(noRssSnap.agentCount, 0);
+  const noRssReport = formatResourceReport(evaluateResourceAdmission({ snapshot: noRssSnap }), "en");
+  assert.match(noRssReport, /Agent tree RSS: unavailable/);
+
+  // Admission thresholds remain unchanged
+  const lowFree = evaluateResourceAdmission({
+    snapshot: { ...snap, pressureLevel: 1, availablePercent: 10 },
+    mode: "heavy",
+    swapoutsDelta: 0,
+  });
+  assert.equal(lowFree.safe, false);
+  assert.equal(lowFree.reason, "low_free");
+
+  // resource-cli JSON surfaces capability metadata
+  const { parseResourceCliArgs, runResourceCheck } = await import("../lib/resource-cli.ts");
+  const { result } = runResourceCheck(parseResourceCliArgs(["--json"]), { sample: () => snap });
+  assert.equal(result.swap_supported, false);
+  assert.equal(result.compressed_supported, false);
+  assert.equal(result.agent_rss_scope, "process");
 });
