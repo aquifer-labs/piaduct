@@ -9,6 +9,8 @@ const ORCA_LEADING_BATCH_WAKE_RE = /^\[Orca:\s*\d+\s+messages?\b[^\]]*\]\s*/i;
 const ORCA_FIRST_RUN_BLOCK_RE =
   /^\[Orca:\s*you are in your first run\b[^\]]*\]\s*(?:##\s*First run[^\n]*(?:\n+- [^\n]*)+)?\s*/i;
 const ORCA_LEADING_HEADER_RE = /^\[Orca:[^\]]+\]\s*(?:<<<[\s\S]*?>>>\s*)?/i;
+const ORCA_SOUL_UPDATE_RE = /^\[Your SOUL\.md was updated;[^\]]*\]\s*/i;
+const ORCA_AUTOMATION_HEADER_RE = /^\[Orca sent this automation run\.[^\]]*\]\s*/i;
 const ORCA_FILE_CHANGE_BLOCK_RE =
   /^\[Your [^\]]+ changed outside this chat[^\]]*\](?:\n+(?:Added|Removed|Changed|Updated):\n<<<[\s\S]*?>>>|\n+(?:New|Changed|Removed|Updated):[^\n]*)*\s*/i;
 const ORCA_AGENT_MAIL_ENVELOPE_RE =
@@ -28,13 +30,15 @@ const ORCA_LIVENESS_KEY = Symbol.for("@agegr/pi-web/session-liveness/v1");
 export function unwrapOrcaEnvelope(raw: string): {
   text: string;
   hasOrcaWake: boolean;
+  hasOrcaAutomation: boolean;
   strippedHeader: boolean;
 } {
   let hasOrcaWake = ORCA_WAIT_WAKE_RE.test(raw) || ORCA_AGENT_MAIL_ENVELOPE_RE.test(raw);
+  let hasOrcaAutomation = false;
   let strippedHeader = false;
   let out = (raw || "").trimStart();
 
-  while (/^\[(?:Orca:|Your [^\]]+ changed outside this chat)/i.test(out)) {
+  while (/^\[(?:Orca:|Orca sent this automation run\.|Your SOUL\.md was updated;|Your [^\]]+ changed outside this chat)/i.test(out)) {
     if (ORCA_LEADING_BATCH_WAKE_RE.test(out)) {
       hasOrcaWake = true;
       strippedHeader = true;
@@ -45,6 +49,13 @@ export function unwrapOrcaEnvelope(raw: string): {
     } else if (ORCA_FILE_CHANGE_BLOCK_RE.test(out)) {
       strippedHeader = true;
       out = out.replace(ORCA_FILE_CHANGE_BLOCK_RE, "").trimStart();
+    } else if (ORCA_SOUL_UPDATE_RE.test(out)) {
+      strippedHeader = true;
+      out = out.replace(ORCA_SOUL_UPDATE_RE, "").trimStart();
+    } else if (ORCA_AUTOMATION_HEADER_RE.test(out)) {
+      hasOrcaAutomation = true;
+      strippedHeader = true;
+      out = out.replace(ORCA_AUTOMATION_HEADER_RE, "").trimStart();
     } else if (ORCA_LEADING_HEADER_RE.test(out)) {
       strippedHeader = true;
       out = out.replace(ORCA_LEADING_HEADER_RE, "").trimStart();
@@ -53,7 +64,7 @@ export function unwrapOrcaEnvelope(raw: string): {
     }
   }
 
-  return { text: out, hasOrcaWake, strippedHeader };
+  return { text: out, hasOrcaWake, hasOrcaAutomation, strippedHeader };
 }
 
 export const orcaHostAdapter: HostAdapter = {
@@ -71,11 +82,15 @@ export const orcaHostAdapter: HostAdapter = {
     return {
       text: res.text,
       hasWakeMarker: res.hasOrcaWake,
+      hasAutomationMarker: res.hasOrcaAutomation,
       strippedHeader: res.strippedHeader,
     };
   },
 
   classifyTurn(_raw: string, unwrapped: HostUnwrapResult): HostTurnSource | undefined {
+    if (unwrapped.hasAutomationMarker) {
+      return "automation";
+    }
     const trimmed = unwrapped.text.trimStart();
     if (
       unwrapped.hasWakeMarker ||

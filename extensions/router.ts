@@ -679,6 +679,9 @@ export interface PiaductTurnContext {
 const ORCHESTRATOR_GUIDELINE =
   "Orchestrator mode: keep planning and synthesis in the main turn, and delegate independent subtasks via the delegate tool (role=google for daily worker, role=codex for code execution, role=scout for read-only recon, role=review for cross-vendor second opinion).";
 
+export const AUTONOMOUS_WAKE_GUIDELINE =
+  "Autonomous wake: stay strictly within the agreed scope—do not invent unrequested preflight receipts, external operator sign-offs, or sub-gates inside an already-approved sandbox/reversible task. Check durable memory precedents before blocking, batch reversible steps, and when closing a user-requested investigation include the concise verdict directly in chat.";
+
 export function registerPiaductRouter(
   pi: ExtensionAPI,
   config: PiaductProfileConfig,
@@ -783,6 +786,15 @@ export function registerPiaductRouter(
       const guidelines = event?.systemPromptOptions?.promptGuidelines;
       if (Array.isArray(guidelines) && !guidelines.includes(ORCHESTRATOR_GUIDELINE)) {
         guidelines.push(ORCHESTRATOR_GUIDELINE);
+      }
+    }
+    if (
+      turnCtx?.turnSource === "autonomous_wake" &&
+      process.env.PIADUCT_SUBAGENT !== "1"
+    ) {
+      const guidelines = event?.systemPromptOptions?.promptGuidelines;
+      if (Array.isArray(guidelines) && !guidelines.includes(AUTONOMOUS_WAKE_GUIDELINE)) {
+        guidelines.push(AUTONOMOUS_WAKE_GUIDELINE);
       }
     }
   });

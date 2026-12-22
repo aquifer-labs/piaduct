@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { execFile } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { orcaHostAdapter } from "../lib/hosts/orca.ts";
 import { resolveLocale } from "../lib/i18n.ts";
 import type { PiaductProfileConfig } from "../lib/profile-config.ts";
 import type { PiaductTurnContext } from "./router.ts";
@@ -19,6 +21,7 @@ export interface AskUserQuestionItem {
 
 export interface AskUserParams {
   questions: AskUserQuestionItem[];
+  itemId?: number;
 }
 
 export interface AskUserAnswer {
@@ -32,7 +35,36 @@ export interface AskUserResult {
   answered: boolean;
   mode: "inline" | "async_required";
   answers?: AskUserAnswer[];
+  syncedItemId?: number;
   guidance?: string;
+}
+
+export type SyncItemDecisionFn = (itemId: number, comment: string) => Promise<boolean>;
+
+function defaultSyncOrcaItemDecision(itemId: number, comment: string): Promise<boolean> {
+  const orcaBin = process.env.ORCA_CLI_COMMAND?.trim() || "orca";
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        orcaBin,
+        ["bot", "item", "comment", String(itemId), "--text", comment],
+        { timeout: 5000, encoding: "utf8" },
+        (error) => resolve(!error),
+      );
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+function formatInlineDecisionComment(answers: readonly AskUserAnswer[]): string {
+  const lines = answers
+    .filter((a) => !a.cancelled)
+    .map((a) => {
+      const value = a.isOther ? "Other (reply in chat)" : a.selected ?? "";
+      return `Inline decision: ${a.question} -> ${value}`;
+    });
+  return lines.join("\n").slice(0, 600);
 }
 
 function getAskLabels(locale?: string): { recommended: string; other: string } {
@@ -74,6 +106,7 @@ export async function executeAskUserQuestion(
   ctx: Pick<ExtensionContext, "hasUI" | "ui"> | undefined,
   turnCtx: Pick<PiaductTurnContext, "turnSource">,
   locale?: string,
+  opts?: { syncItemDecision?: SyncItemDecisionFn; orcaActive?: boolean },
 ): Promise<AskUserResult> {
   const questions = Array.isArray(params?.questions) ? params.questions.slice(0, 4) : [];
   if (questions.length === 0) {
@@ -94,7 +127,7 @@ export async function executeAskUserQuestion(
       answered: false,
       mode: "async_required",
       guidance:
-        "Inline selection is unavailable on non-human or headless turns. Post the decision asynchronously using the host's item/inbox gate (for example: `orca bot item set <id> --status needs-you --comment '<context>' --ask '<question?>' --option '<label> | <detail>' --recommended 1`).",
+        "Inline selection is unavailable on non-human or headless turns. Post the clickable decision card on the item (for example: `orca bot item set <id> --status needs-you --comment '<context>' --ask '<question?>' --option '<label> | <detail>' --recommended 1`) AND post a short 2–3 line chat summary pointing to the clickable Needs you card.",
     };
   }
 
@@ -118,10 +151,27 @@ export async function executeAskUserQuestion(
     }
   }
 
+  const answered = answers.some((a) => !a.cancelled);
+  const rawItemId = params.itemId;
+  const itemId =
+    typeof rawItemId === "number" && Number.isInteger(rawItemId) && rawItemId > 0
+      ? rawItemId
+      : undefined;
+  let syncedItemId: number | undefined;
+  if (answered && itemId && opts?.orcaActive && opts.syncItemDecision) {
+    try {
+      const ok = await opts.syncItemDecision(itemId, formatInlineDecisionComment(answers));
+      if (ok) syncedItemId = itemId;
+    } catch {
+      // Fail-open: never block inline user decision flow if host comment sync fails.
+    }
+  }
+
   return {
-    answered: answers.some((a) => !a.cancelled),
+    answered,
     mode: "inline",
     answers,
+    ...(syncedItemId !== undefined ? { syncedItemId } : {}),
   };
 }
 
@@ -145,6 +195,12 @@ export function registerPiaductAskUser(
       additionalProperties: false,
       required: ["questions"],
       properties: {
+        itemId: {
+          type: "integer",
+          minimum: 1,
+          description:
+            "Optional host item/ticket ID (e.g. Orca item number) to append the chosen decision as an audit comment after inline selection.",
+        },
         questions: {
           type: "array",
           minItems: 1,
@@ -182,6 +238,10 @@ export function registerPiaductAskUser(
         ctx,
         turnCtx,
         config.locale,
+        {
+          orcaActive: orcaHostAdapter.isActive(config),
+          syncItemDecision: defaultSyncOrcaItemDecision,
+        },
       );
       return {
         content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }],

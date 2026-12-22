@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { defaultProfileConfig } from "../lib/profile-config.ts";
 import {
+  AUTONOMOUS_WAKE_GUIDELINE,
   annotateGoogleInteractionsRetryableError,
   classifyTurnSource,
   formatAutoModelName,
@@ -409,6 +410,28 @@ test("classifyTurnSource + automationMode cover Orca, OpenBot, [Routine:*], and 
   );
   assert.equal(classifyTurnSource("[Routine:api] Run morning check"), "automation_api");
   assert.equal(classifyTurnSource("[Routine:codex] Run weekly digest"), "automation_codex");
+  assert.equal(
+    classifyTurnSource("[Orca sent this automation run. No person sent a new message.]\n\nCheck status"),
+    "automation",
+  );
+  assert.equal(
+    classifyTurnSource("[Orca sent this automation run. No person sent a new message.] [Routine:api] Morning check"),
+    "automation_api",
+  );
+  assert.equal(
+    classifyTurnSource("[Orca sent this automation run. No person sent a new message.]\n\n[Routine:api] Morning check"),
+    "automation_api",
+  );
+  assert.equal(
+    classifyTurnSource("[Orca sent this automation run. No person sent a new message.]\n\n[Routine:codex] Night check"),
+    "automation_codex",
+  );
+  assert.equal(
+    unwrapOrcaEnvelope(
+      "[Your SOUL.md was updated; this replaces your earlier standing instructions.]\n\nActual question",
+    ).text,
+    "Actual question",
+  );
   assert.equal(classifyTurnSource("Plain prompt", { PIADUCT_AUTOMATION: "1" }), "automation");
   assert.equal(classifyTurnSource("Plain prompt", { PIADUCT_AUTONOMOUS_WAKE: "1" }), "autonomous_wake");
 });
@@ -748,7 +771,8 @@ test("orchestrator mode keeps human turns on Google, injects orchestrator guidel
 
   const gWake = [];
   await handlers.get("before_agent_start")({ prompt: "Tidy-up: tidy your memory.", systemPromptOptions: { promptGuidelines: gWake } });
-  assert.equal(gWake.length, 0);
+  assert.equal(gWake.some((g) => /role=review/.test(g)), false);
+  assert.deepEqual(gWake, [AUTONOMOUS_WAKE_GUIDELINE]);
 });
 
 test("transient transport drops (1012, ECONNRESET, Connect Timeout) retry same model up to N times before failover and honor ToS", async () => {
@@ -1137,4 +1161,56 @@ test("google-interactions mid-turn stream errors are annotated for retry and fai
   assert.equal(retry3.model.provider, "openai-codex");
   assert.equal(retry3.model.id, "gpt-6.1-terra");
   assert.notEqual(retry3.model.id, "gpt-6.2-sol");
+});
+
+test("before_agent_start injects AUTONOMOUS_WAKE_GUIDELINE only on autonomous_wake outside subagents", async () => {
+  const cfg = defaultProfileConfig("personal", "personal");
+  const handlers = new Map();
+  const prevSubagent = process.env.PIADUCT_SUBAGENT;
+  delete process.env.PIADUCT_SUBAGENT;
+  try {
+    const turnCtx = { turnSource: "human" };
+    registerPiaductRouter(
+      {
+        on(name, fn) {
+          handlers.set(name, fn);
+        },
+        registerVirtualModel() {},
+        registerCommand() {},
+        appendEntry() {},
+      },
+      cfg,
+      turnCtx,
+    );
+    const onBeforeStart = handlers.get("before_agent_start");
+    assert.equal(typeof onBeforeStart, "function");
+
+    const humanGuidelines = [];
+    await onBeforeStart(
+      { prompt: "Check status", systemPromptOptions: { promptGuidelines: humanGuidelines } },
+    );
+    assert.equal(humanGuidelines.includes(AUTONOMOUS_WAKE_GUIDELINE), false);
+
+    const wakeGuidelines = [];
+    const wakePrompt = "──── From: ORCA_SESSION_ID:26dc1d96 (status) ────\nSubject: Done";
+    await onBeforeStart(
+      { prompt: wakePrompt, systemPromptOptions: { promptGuidelines: wakeGuidelines } },
+    );
+    assert.equal(wakeGuidelines.includes(AUTONOMOUS_WAKE_GUIDELINE), true);
+    // Deduplicated on repeated invocation.
+    await onBeforeStart(
+      { prompt: wakePrompt, systemPromptOptions: { promptGuidelines: wakeGuidelines } },
+    );
+    assert.equal(wakeGuidelines.filter((g) => g === AUTONOMOUS_WAKE_GUIDELINE).length, 1);
+
+    process.env.PIADUCT_SUBAGENT = "1";
+    const subGuidelines = [];
+    await onBeforeStart(
+      { prompt: wakePrompt, systemPromptOptions: { promptGuidelines: subGuidelines } },
+    );
+    assert.equal(subGuidelines.includes(AUTONOMOUS_WAKE_GUIDELINE), false);
+  } finally {
+    if (prevSubagent === undefined) delete process.env.PIADUCT_SUBAGENT;
+    else process.env.PIADUCT_SUBAGENT = prevSubagent;
+  }
 });

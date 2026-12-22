@@ -49,8 +49,9 @@ Create an external profile overlay (e.g. `~/.config/piaduct/profiles/my-orca.jso
 When `"hosts": ["orca"]` (or auto-detected) is active:
 
 1. **ToS-Safe Turn Routing (`router.ts` + `lib/hosts/orca.ts`)**:
-   - Strips Orca system headers (`[Orca: N messages]`, `[Orca: first run]`, `[Your ... changed outside this chat]`) and detects inter-bot agent mail (`──── From: ... ────`), dispatched worker prompts, wait-timer wakes, `Tidy-up:`, and `Look around:`.
+   - Strips Orca system headers (`[Orca: N messages]`, `[Orca: first run]`, `[Orca sent this automation run.]`, `[Your SOUL.md was updated; ...]`, `[Your ... changed outside this chat]`) and detects inter-bot agent mail (`──── From: ... ────`), dispatched worker prompts, wait-timer wakes, `Tidy-up:`, and `Look around:`.
    - Routes interactive human turns to your interactive provider (`google-ai-ultra`) and routes autonomous wakes / scheduled routines to Codex (`autonomousWakeMode`) or Paid API (`automationMode` / `[Routine:api]`) — failing closed if a consumer OAuth provider would run unattended.
+   - Injects `AUTONOMOUS_WAKE_GUIDELINE` on `autonomous_wake` turns (never on human turns or subagents) so background wakes stay inside the agreed scope, avoid invented preflight receipts/sub-gates, and include the concise verdict directly in chat when closing an owner-requested check.
 2. **Scratchpad Containment (`lib/shell-guard.ts`)**:
    - Automatically trusts `ORCA_CHAT_SCRATCH_DIR` and `ORCA_SESSION_ID` temp paths for `rm -rf` / cleanup commands inside a bot's scratchpad while still asking before deleting outside paths.
 3. **Native Orca Approval Cards (`extensions/guardrails.ts`)**:
@@ -69,10 +70,15 @@ export ARTESIAN_STATE_DB="$HOME/.local/state/artesian/pi-state.sqlite"
 export ARTESIAN_DREAM_ON_COMPACT=1
 export ARTESIAN_DREAM_KEEP=5
 export ARTESIAN_DREAM_COOLDOWN_SEC=1800
-export ARTESIAN_PI_MAX_PREV_SUMMARY_CHARS=12000
+export ARTESIAN_PI_MAX_PREV_SUMMARY_CHARS=6000
 ```
 
-Each Orca bot writes its hot anchor and compaction log to the multi-process-safe SQLite WAL store (`ARTESIAN_STATE_DB`, with `<1 ms` post-compaction recovery before any network call) and syncs checkpoints asynchronously to Qdrant through a persistent `sync_outbox`. On `session_before_compact`, Artesian strips ephemeral scratch/temp paths and bounds `previousSummary` to stop compaction snowballing, while `ARTESIAN_DREAM_KEEP` and `ARTESIAN_DREAM_COOLDOWN_SEC` keep background dream output bounded.
+Each Orca bot writes its hot anchor and compaction log to the multi-process-safe SQLite WAL store (`ARTESIAN_STATE_DB`) and syncs checkpoints asynchronously to Qdrant **once per compaction** (after distillation in `session_compact`) through a persistent `sync_outbox`. Starting in Artesian `v0.5.27`:
+
+- `session_start` injects `artesian-session-anchor` only on empty `startup` sessions (never on `resume` or non-empty branches, preserving prompt caches).
+- `isNonAnchorPrompt` ignores background `Tidy-up`, automation, and watchdog prompts so they never overwrite the active human task anchor.
+- `session_before_compact` strips ephemeral scratch/temp paths, removes synthetic `artesian-session-anchor` / `artesian-compaction-recovery` self-echo messages from `messagesToSummarize`, and bounds `previousSummary` (dropping stale `## Blocked` sections first when over budget).
+- `session_compact` does not echo a duplicate summary after Pi's own compaction entry (opt in with `ARTESIAN_PI_EMIT_COMPACTION_ECHO=1`), and `aquifer` excludes `artesian-session` checkpoints from `memory.find` / `memory.context` by default unless `scope=session`, `session_id`, `tags=["artesian-session"]`, or `session:*` `node_id` is passed.
 
 ## 4. Shared Codex Worker Guardrails (`piaduct guard`)
 
@@ -107,8 +113,8 @@ Keep bot `SOUL.md` `Needs you` prompts concise: post a 3–5 line summary + numb
 
 ## 6. Inline Choices (`ask_user_question`) vs Async Item Gates
 
-- During **interactive human turns**, Piaduct registers the `ask_user_question` tool (`extensions/ask-user.ts`), which calls `ctx.ui.select(...)` so clickable options render directly inline inside Orca's chat feed.
-- During **autonomous wakes or headless turns**, `ask_user_question` returns `{ answered: false, mode: "async_required" }` without blocking — fall back to Orca's async item gate (`orca bot item set <id> --status needs-you --comment '...' --ask '...' --option '...'`).
+- During **interactive human turns**, Piaduct registers the `ask_user_question` tool (`extensions/ask-user.ts`), which calls `ctx.ui.select(...)` so clickable options render directly inline inside Orca's chat feed. When optional `itemId` is passed, Piaduct automatically (fail-open) appends the chosen decision as an audit comment on the matching Orca item (`orca bot item comment <id> --text ...`).
+- During **autonomous wakes or headless turns**, `ask_user_question` returns `{ answered: false, mode: "async_required" }` without blocking — fall back to Orca's async item gate (`orca bot item set <id> --status needs-you --comment '...' --ask '...' --option '...'`) plus a 2–3 line chat summary pointing to the clickable `Needs you` card.
 
 ## 7. Preventing Idle-Item Watchdog Loops
 
