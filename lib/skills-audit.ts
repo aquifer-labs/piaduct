@@ -144,16 +144,26 @@ export function formatSkillsAuditReport(report: SkillsAuditReport): string {
   return lines.join("\n");
 }
 
-/** Materialize curated skill symlinks into one Pi profile's `skills/` directory. */
+/** Materialize curated skills into one Pi profile's `skills/` directory (install-only copy on Windows, symlinks elsewhere). */
 export function syncProfileSkills(params: {
   profileDir: string;
   sources: readonly string[];
   allowlist: readonly string[];
-}): { linked: string[]; missing: string[]; skippedInvalid: string[] } {
+  platform?: NodeJS.Platform;
+}): {
+  linked: string[];
+  copied: string[];
+  preserved: string[];
+  missing: string[];
+  skippedInvalid: string[];
+} {
   const skillsDest = path.join(params.profileDir, "skills");
   fs.mkdirSync(skillsDest, { recursive: true });
+  const platform = params.platform ?? process.platform;
 
   const linked: string[] = [];
+  const copied: string[] = [];
+  const preserved: string[] = [];
   const missing: string[] = [];
   const skippedInvalid: string[] = [];
 
@@ -176,11 +186,29 @@ export function syncProfileSkills(params: {
       continue;
     }
     const destPath = path.join(skillsDest, name);
+    if (platform === "win32") {
+      let exists = false;
+      try {
+        fs.lstatSync(destPath);
+        exists = true;
+      } catch {
+        // does not exist
+      }
+      if (exists) {
+        preserved.push(name);
+        continue;
+      }
+      fs.cpSync(foundSrc, destPath, { recursive: true });
+      copied.push(name);
+      linked.push(name);
+      continue;
+    }
     try {
       const st = fs.lstatSync(destPath);
       if (st.isSymbolicLink() || st.isFile()) {
         fs.unlinkSync(destPath);
       } else {
+        preserved.push(name);
         continue; // Do not overwrite non-symlink user directory
       }
     } catch {
@@ -190,7 +218,7 @@ export function syncProfileSkills(params: {
     linked.push(name);
   }
 
-  return { linked, missing, skippedInvalid };
+  return { linked, copied, preserved, missing, skippedInvalid };
 }
 
 function main(): void {
