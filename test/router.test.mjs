@@ -6,10 +6,13 @@ import { defaultProfileConfig } from "../lib/profile-config.ts";
 import {
   AUTONOMOUS_WAKE_GUIDELINE,
   annotateGoogleInteractionsRetryableError,
+  annotateQuotaFailoverError,
+  classifyQuotaFailure,
   classifyTurnSource,
   formatAutoModelName,
   isAutonomousWakePrompt,
   isGoogleInteractionsStreamFailure,
+  isProviderQuotaExhaustedError,
   isTransientTransportError,
   parseTriageDecision,
   registerPiaductRouter,
@@ -1213,4 +1216,150 @@ test("before_agent_start injects AUTONOMOUS_WAKE_GUIDELINE only on autonomous_wa
     if (prevSubagent === undefined) delete process.env.PIADUCT_SUBAGENT;
     else process.env.PIADUCT_SUBAGENT = prevSubagent;
   }
+});
+
+test("quota exhaustion triggers idempotent annotation, cooldown, immediate Codex failover, and reset-cooldown", async () => {
+  const monthlyErr =
+    "429 You've reached your monthly Google AI Ultra allowance in third-party apps. Switch to a Gemini API key or wait for it to reset.";
+
+  assert.equal(classifyQuotaFailure(monthlyErr), "quota");
+  assert.equal(isProviderQuotaExhaustedError(monthlyErr), true);
+  assert.equal(classifyQuotaFailure("429 Too Many Requests"), "rate_limit");
+  assert.equal(classifyQuotaFailure("400 Bad Request"), null);
+  assert.equal(classifyQuotaFailure("401 Unauthorized"), null);
+  assert.equal(classifyQuotaFailure("context_length_exceeded"), null);
+  assert.equal(
+    classifyQuotaFailure("gemini-4-helium is not available on the Google AI Ultra plan"),
+    null,
+  );
+
+  const tagged = annotateQuotaFailoverError({
+    role: "assistant",
+    stopReason: "error",
+    errorMessage: monthlyErr,
+  });
+  assert.equal(tagged?.kind, "quota");
+  assert.match(tagged?.message.errorMessage || "", /\(provider stopped with: error\)$/);
+  // Idempotent on already-annotated message.
+  assert.equal(annotateQuotaFailoverError(tagged?.message), undefined);
+  // Hard client errors are never annotated.
+  assert.equal(
+    annotateQuotaFailoverError({
+      role: "assistant",
+      stopReason: "error",
+      errorMessage: "400 Invalid request argument",
+    }),
+    undefined,
+  );
+
+  const cfg = defaultProfileConfig("personal", "personal");
+  cfg.router = { ...cfg.router, defaultMode: "google", cooldownStatePath: "" };
+  const handlers = new Map();
+  let virtualRoute;
+  let routerCmd;
+  const notices = [];
+  const turnCtx = { turnSource: "human" };
+  registerPiaductRouter(
+    {
+      on(name, fn) {
+        handlers.set(name, fn);
+      },
+      registerVirtualModel(def) {
+        virtualRoute = def.route;
+      },
+      registerCommand(name, def) {
+        if (name === "router") routerCmd = def;
+      },
+      appendEntry() {},
+    },
+    cfg,
+    turnCtx,
+  );
+
+  const models = [
+    { provider: "google-ai-ultra", id: "gemini-4-neon" },
+    { provider: "google-ai-ultra", id: "gemini-4-helium" },
+    { provider: "openai-codex", id: "gpt-6.2-sol" },
+    { provider: "openai-codex", id: "gpt-6.1-terra" },
+  ];
+  const registry = makeRegistry(models, new Set(["google-ai-ultra", "openai-codex"]));
+  const ctx = {
+    modelRegistry: registry,
+    ui: {
+      notify(msg, level) {
+        notices.push({ msg, level });
+      },
+    },
+  };
+
+  // Initial user turn picks google-ai-ultra/gemini-4-neon.
+  const first = await virtualRoute(
+    {
+      reason: "user",
+      thinkingLevel: "high",
+      messages: [{ role: "user", content: "Summarize today's incident" }],
+    },
+    ctx,
+  );
+  assert.equal(first.model.provider, "google-ai-ultra");
+  assert.equal(first.model.id, "gemini-4-neon");
+
+  // message_end records cooldown and annotates the 429 monthly allowance error so Pi triggers retry.
+  const onMessageEnd = handlers.get("message_end");
+  const msgEndRes = await onMessageEnd({
+    message: {
+      role: "assistant",
+      provider: "google-ai-ultra",
+      stopReason: "error",
+      errorMessage: monthlyErr,
+    },
+  });
+  assert.match(msgEndRes?.message?.errorMessage || "", /\(provider stopped with: error\)$/);
+
+  // retry skips google-ai-ultra entirely (not falling back to helium!) and lands on openai-codex/gpt-6.2-sol.
+  const retried = await virtualRoute(
+    {
+      reason: "retry",
+      thinkingLevel: "high",
+      messages: [{ role: "user", content: "Summarize today's incident" }],
+      failed: {
+        model: first.model,
+        thinkingLevel: "high",
+        message: { errorMessage: monthlyErr },
+      },
+    },
+    ctx,
+  );
+  assert.equal(retried.model.provider, "openai-codex");
+  assert.equal(retried.model.id, "gpt-6.2-sol");
+  assert.ok(notices.some((n) => n.msg.includes("google-ai-ultra") && n.msg.includes("openai-codex")));
+
+  // Next fresh user turn stays on openai-codex while cooldown is active.
+  const nextUser = await virtualRoute(
+    {
+      reason: "user",
+      thinkingLevel: "high",
+      messages: [{ role: "user", content: "Another question" }],
+    },
+    ctx,
+  );
+  assert.equal(nextUser.model.provider, "openai-codex");
+  assert.equal(nextUser.model.id, "gpt-6.2-sol");
+
+  // Status reports the active cooldown.
+  await routerCmd.handler("status", ctx);
+  assert.ok(notices.some((n) => n.msg.includes("cooldowns=[google-ai-ultra:")));
+
+  // reset-cooldown clears it so subsequent user turn returns to google-ai-ultra.
+  await routerCmd.handler("reset-cooldown", ctx);
+  const afterReset = await virtualRoute(
+    {
+      reason: "user",
+      thinkingLevel: "high",
+      messages: [{ role: "user", content: "Quota reset" }],
+    },
+    ctx,
+  );
+  assert.equal(afterReset.model.provider, "google-ai-ultra");
+  assert.equal(afterReset.model.id, "gemini-4-neon");
 });

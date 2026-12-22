@@ -45,6 +45,9 @@ export interface RouterProfileConfig {
   triageTimeoutMs?: number;
   maxSameModelTransientRetries?: number;
   maxStreamRecoveryRetries?: number;
+  quotaCooldownMinutes?: number;
+  rateLimitCooldownMinutes?: number;
+  cooldownStatePath?: string;
 }
 
 export interface ArtesianProfileConfig {

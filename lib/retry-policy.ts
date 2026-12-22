@@ -12,6 +12,14 @@ export interface StreamFailureRule {
   kind: "provider_stream_failure" | "transient_transport";
 }
 
+const PROVIDER_QUOTA_EXHAUSTED_RE =
+  /reached\s+(?:your\s+)?(?:monthly|daily|today's)\s+.*?(?:allowance|limit)|monthly\s+google\s+ai\s+ultra\s+allowance\s+reached|insufficient_quota|quota\s+exceeded|out\s+of\s+budget|subscription_sharing_usage_limit_exceeded|subscription_sharing_workplace_individual_usage_limit_exceeded|GoUsageLimitError|FreeUsageLimitError/i;
+
+const PROVIDER_RATE_LIMIT_RE = /\b429\b|rate[\s_-]*limit/i;
+
+const HARD_CLIENT_ERROR_RE =
+  /\b(?:400|401|403|404|413|422)\b|unauthorized|forbidden|invalid(?:[\s_-]+(?:api|model|request|argument))?|context[\s_-]*(?:length|window)|is\s+not\s+available\s+on\s+the\s+google\s+ai\s+ultra\s+plan|failed\s+to\s+extract\s+accountid\s+from\s+token/i;
+
 const NON_RETRYABLE_ERROR_RE =
   /\b(?:400|401|403|404|413|422|429|529)\b|rate[\s_-]*limit|quota|exhausted|insufficient|unauthorized|forbidden|invalid(?:[\s_-]+(?:api|model|request|argument))?|context[\s_-]*(?:length|window)|overloaded|reached\s+(?:your\s+)?(?:monthly|daily|today's)\s+.*?(?:allowance|limit)|monthly\s+google\s+ai\s+ultra\s+allowance\s+reached|is\s+not\s+available\s+on\s+the\s+google\s+ai\s+ultra\s+plan|insufficient_quota|out\s+of\s+budget|quota\s+exceeded|\bbilling\b|subscription_sharing_usage_limit_exceeded|subscription_sharing_workplace_individual_usage_limit_exceeded|GoUsageLimitError|FreeUsageLimitError|failed\s+to\s+extract\s+accountid\s+from\s+token/i;
 
@@ -115,4 +123,38 @@ export function annotateGoogleInteractionsRetryableError<
   const msg = typeof message?.errorMessage === "string" ? message.errorMessage.trim() : "";
   if (!isGoogleInteractionsStreamFailure(msg)) return undefined;
   return annotateRetryableStreamError(message)?.message;
+}
+
+/** Classify quota exhaustion vs transient rate limit for provider cooldown and cross-provider failover. */
+export function classifyQuotaFailure(errorMessage?: string): "quota" | "rate_limit" | null {
+  const msg = (errorMessage || "").trim();
+  if (!msg) return null;
+  if (PROVIDER_QUOTA_EXHAUSTED_RE.test(msg)) return "quota";
+  if (HARD_CLIENT_ERROR_RE.test(msg)) return null;
+  if (PROVIDER_RATE_LIMIT_RE.test(msg)) return "rate_limit";
+  return null;
+}
+
+/** True when an error signals provider quota exhaustion or rate limiting that warrants failing over to another provider. */
+export function isProviderQuotaExhaustedError(errorMessage?: string): boolean {
+  return classifyQuotaFailure(errorMessage) !== null;
+}
+
+/** Suffix-tag quota/rate-limit errors idempotently so Pi invokes piaduct/auto route(reason="retry") for cross-provider failover. */
+export function annotateQuotaFailoverError<
+  T extends { role?: string; stopReason?: string; errorMessage?: string },
+>(
+  message: T | undefined,
+): { message: T; kind: "quota" | "rate_limit" } | undefined {
+  if (!message || message.role !== "assistant" || message.stopReason !== "error") {
+    return undefined;
+  }
+  const msg = typeof message.errorMessage === "string" ? message.errorMessage.trim() : "";
+  if (!msg || ALREADY_ANNOTATED_RETRYABLE_RE.test(msg)) return undefined;
+  const kind = classifyQuotaFailure(msg);
+  if (!kind) return undefined;
+  return {
+    message: { ...message, errorMessage: `${msg} (provider stopped with: error)` },
+    kind,
+  };
 }

@@ -1,6 +1,6 @@
 {
   "name": "@aquifer-labs/piaduct",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "description": "Minimalist, zero-bloat Pi agent harness with profile overlays, deterministic guardrails, virtual-model routing, and Artesian memory lifecycle.",
   "type": "module",
   "license": "Apache-2.0",
