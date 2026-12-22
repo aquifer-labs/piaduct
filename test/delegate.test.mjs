@@ -231,3 +231,33 @@ test("resolveWorkerTarget validates explicit provider/model honestly and Orca li
     else globalThis[sym] = prevReg;
   }
 });
+
+test("registerPiaductDelegate skips /second-opinion when launcher owns it and keeps standalone default", async () => {
+  const { registerPiaductDelegate } = await import("../extensions/delegate.ts");
+
+  const defaultCmds = [];
+  registerPiaductDelegate(
+    { on() {}, registerTool() {}, registerCommand: (name) => defaultCmds.push(name) },
+    defaultProfileConfig("personal", "personal"),
+  );
+  assert.deepEqual(defaultCmds, ["second-opinion"]);
+
+  const ownedCmds = [];
+  registerPiaductDelegate(
+    { on() {}, registerTool() {}, registerCommand: (name) => ownedCmds.push(name) },
+    { ...defaultProfileConfig("managed", "personal"), launcher: { managed: true, ownsSecondOpinion: true } },
+  );
+  assert.deepEqual(ownedCmds, []);
+
+  const preRegisteredCmds = [];
+  registerPiaductDelegate(
+    {
+      on() {},
+      registerTool() {},
+      getCommands: () => [{ name: "second-opinion", source: "extension" }],
+      registerCommand: (name) => preRegisteredCmds.push(name),
+    },
+    { ...defaultProfileConfig("managed", "personal"), launcher: { managed: true } },
+  );
+  assert.deepEqual(preRegisteredCmds, []);
+});
