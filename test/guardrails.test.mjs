@@ -534,3 +534,154 @@ test("runExternalPreToolHooks forwards scratchpad_dir and session_id from enviro
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("registerPiaductGuardrails /approvals toggles session-only shell confirmations via one nativeGuard dialog", async () => {
+  const handlers = new Map();
+  const commands = new Map();
+  const fakePi = {
+    on(ev, fn) {
+      handlers.set(ev, fn);
+    },
+    registerCommand(name, spec) {
+      commands.set(name, spec);
+    },
+  };
+  const turnCtx = { turnSource: "human" };
+  const cfg = {
+    ...defaultProfileConfig("approvals-demo", "personal"),
+    locale: "en",
+    nativeGuard: {
+      enabled: true,
+      askBehavior: "select",
+      hardDenyPatterns: ["shred"],
+      onceOnlyPatterns: ["git-push-main"],
+    },
+  };
+  registerPiaductGuardrails(fakePi, cfg, turnCtx);
+
+  const onSessionStart = handlers.get("session_start");
+  const onToolCall = handlers.get("tool_call");
+  const approvalsCmd = commands.get("approvals");
+  assert.ok(approvalsCmd);
+
+  const notices = [];
+  const statuses = new Map();
+  let dialogCount = 0;
+  let lastDialogTitle = "";
+  let selectAction = "allow-once";
+  let confirmResult = true;
+
+  const makeCtx = (overrides = {}) => ({
+    hasUI: true,
+    mode: "tui",
+    isIdle: () => true,
+    isProjectTrusted: () => true,
+    model: { provider: "piaduct" },
+    ui: {
+      notify: (msg, level) => notices.push({ msg, level }),
+      setStatus: (key, val) => statuses.set(key, val),
+      select: async (title, options) => {
+        dialogCount += 1;
+        lastDialogTitle = title;
+        if (selectAction === "allow-run") return options[1];
+        if (selectAction === "deny") return options[2];
+        return options[0];
+      },
+      confirm: async (title, message) => {
+        dialogCount += 1;
+        lastDialogTitle = `${title}\n${message}`;
+        return confirmResult;
+      },
+    },
+    ...overrides,
+  });
+
+  // 1) Default mode is profile; permitted shell command runs with 0 dialogs
+  await approvalsCmd.handler("", makeCtx());
+  assert.match(notices.at(-1).msg, /profile/i);
+  assert.equal(await onToolCall({ toolName: "bash", input: { command: "ls -la" } }, makeCtx()), undefined);
+  assert.equal(dialogCount, 0);
+
+  // 2) Reject mode changes in automation, headless, busy, and untrusted sessions
+  turnCtx.turnSource = "automation_api";
+  await approvalsCmd.handler("shell", makeCtx());
+  assert.equal(notices.at(-1).level, "error");
+  turnCtx.turnSource = "human";
+
+  await approvalsCmd.handler("shell", makeCtx({ hasUI: false }));
+  assert.equal(notices.at(-1).level, "error");
+
+  await approvalsCmd.handler("shell", makeCtx({ mode: "print" }));
+  assert.equal(notices.at(-1).level, "error");
+
+  await approvalsCmd.handler("shell", makeCtx({ isIdle: () => false }));
+  assert.equal(notices.at(-1).level, "warning");
+
+  await approvalsCmd.handler("shell", makeCtx({ isProjectTrusted: () => false }));
+  assert.equal(notices.at(-1).level, "error");
+
+  assert.equal(await onToolCall({ toolName: "bash", input: { command: "ls -la" } }, makeCtx()), undefined);
+  assert.equal(dialogCount, 0, "rejected switches must leave profile mode active");
+
+  // 3) Cache a native rule grant ("rm-recursive"), then switch to shell mode -> cache is cleared
+  selectAction = "allow-run";
+  assert.equal(await onToolCall({ toolName: "bash", input: { command: "rm -rf /tmp/nonscratch-a" } }, makeCtx()), undefined);
+  assert.equal(dialogCount, 1);
+  assert.equal(await onToolCall({ toolName: "bash", input: { command: "rm -rf /tmp/nonscratch-a" } }, makeCtx()), undefined);
+  assert.equal(dialogCount, 1, "grant cached for run before switch");
+
+  await approvalsCmd.handler("shell", makeCtx());
+  assert.equal(statuses.get("piaduct-approvals"), "approvals: shell");
+
+  // 4) Normally permitted bash & powershell prompt once; non-shell tools are unchanged
+  selectAction = "allow-once";
+  assert.equal(await onToolCall({ toolName: "bash", input: { command: "echo hi" } }, makeCtx()), undefined);
+  assert.equal(dialogCount, 2);
+  assert.equal(await onToolCall({ toolName: "powershell", input: { command: "Get-Date" } }, makeCtx()), undefined);
+  assert.equal(dialogCount, 3);
+  assert.equal(await onToolCall({ toolName: "read", input: { path: "README.md" } }, makeCtx()), undefined);
+  assert.equal(dialogCount, 3, "non-shell tool must not prompt");
+
+  // 5) Command matching nativeGuard produces EXACTLY ONE dialog preserving native reason & cleared cache
+  assert.equal(await onToolCall({ toolName: "bash", input: { command: "rm -rf /tmp/nonscratch-a" } }, makeCtx()), undefined);
+  assert.equal(dialogCount, 4, "must prompt once (no duplicate extra dialog) and cache must have been cleared");
+  assert.match(lastDialogTitle, /rm-recursive/);
+
+  // 6) Hard denial still blocks with zero dialogs
+  const hardBlocked = await onToolCall({ toolName: "bash", input: { command: "shred secret.txt" } }, makeCtx());
+  assert.equal(hardBlocked.block, true);
+  assert.equal(dialogCount, 4);
+
+  // 7) Switching back to profile clears cached grants, keeps onceOnly/hard-deny strict, and never auto-approves
+  selectAction = "allow-run";
+  assert.equal(await onToolCall({ toolName: "bash", input: { command: "rm -rf /tmp/nonscratch-b" } }, makeCtx()), undefined);
+  assert.equal(dialogCount, 5);
+  await approvalsCmd.handler("profile", makeCtx());
+  assert.equal(statuses.get("piaduct-approvals"), undefined);
+  assert.equal(await onToolCall({ toolName: "bash", input: { command: "echo ok" } }, makeCtx()), undefined);
+  assert.equal(dialogCount, 5);
+
+  confirmResult = false;
+  const onceOnlyDenied = await onToolCall(
+    { toolName: "bash", input: { command: "git push origin main" } },
+    makeCtx(),
+  );
+  assert.equal(onceOnlyDenied.block, true);
+  assert.equal(dialogCount, 6);
+
+  selectAction = "deny";
+  const nativeAgain = await onToolCall(
+    { toolName: "bash", input: { command: "rm -rf /tmp/nonscratch-b" } },
+    makeCtx(),
+  );
+  assert.equal(nativeAgain.block, true);
+  assert.equal(dialogCount, 7, "returning to profile must clear cached per-run grants");
+
+  // 8) New session resets temporary shell mode to profile
+  await approvalsCmd.handler("shell", makeCtx());
+  assert.equal(statuses.get("piaduct-approvals"), "approvals: shell");
+  await onSessionStart({}, makeCtx());
+  assert.equal(statuses.get("piaduct-approvals"), undefined);
+  assert.equal(await onToolCall({ toolName: "bash", input: { command: "echo after-reset" } }, makeCtx()), undefined);
+  assert.equal(dialogCount, 7);
+});
