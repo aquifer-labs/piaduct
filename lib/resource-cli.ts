@@ -82,6 +82,9 @@ export interface ResourceCheckResult {
   swap_gib: number;
   swap_mode: string;
   swapouts_delta: number;
+  swap_supported?: boolean;
+  compressed_supported?: boolean;
+  agent_rss_scope?: "tree" | "process" | "unavailable";
   reason?: string;
 }
 
@@ -170,6 +173,9 @@ export function runResourceCheck(
     swap_gib: Math.round((finalSnap.swapUsedBytes / GIB) * 100) / 100,
     swap_mode: swapMode,
     swapouts_delta: swapoutsDelta,
+    ...(finalSnap.swapSupported !== undefined ? { swap_supported: finalSnap.swapSupported } : {}),
+    ...(finalSnap.compressedSupported !== undefined ? { compressed_supported: finalSnap.compressedSupported } : {}),
+    ...(finalSnap.agentRssScope !== undefined ? { agent_rss_scope: finalSnap.agentRssScope } : {}),
     ...(reason ? { reason } : {}),
   };
 

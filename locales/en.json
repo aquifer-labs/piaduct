@@ -25,5 +25,7 @@
   "resources.reason.low_free": "available memory below threshold",
   "resources.reason.pressure": "OS VM pressure elevated",
   "resources.reason.agent_rss": "aggregate agent RSS reached 12 GiB budget",
-  "resources.reason.active_swapouts": "active page/swap-outs detected"
+  "resources.reason.active_swapouts": "active page/swap-outs detected",
+  "resources.unavailable": "unavailable",
+  "resources.single_process": "current process only"
 }

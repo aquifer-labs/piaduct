@@ -98,9 +98,24 @@ export function formatResourceReport(
         reason: t(`resources.reason.${decision.reason || "pressure"}`),
       });
 
+  const swapPart =
+    s.swapSupported === false
+      ? `Swap: ${t("resources.unavailable")}`
+      : `Swap: ${gib(s.swapUsedBytes)} / ${gib(s.swapTotalBytes)} GiB`;
+  const compressorPart =
+    s.compressedSupported === false ? undefined : `Compressor: ${gib(s.compressedBytes)} GiB`;
+  const rssPart =
+    s.agentRssScope === "process"
+      ? `Pi process RSS: ${gib(s.agentRssBytes)} GiB (${t("resources.single_process")})`
+      : s.agentRssScope === "unavailable"
+        ? `Agent tree RSS: ${t("resources.unavailable")}`
+        : `Agent tree RSS: ${gib(s.agentRssBytes)} GiB (${s.agentCount} procs)`;
+
+  const detailLine = [swapPart, compressorPart, rssPart].filter(Boolean).join(" | ");
+
   return [
     `${t("resources.title", { platform: s.platform })}: ${admitLabel}`,
     `RAM: ${s.availablePercent}% available (${gib(s.availableBytes)} / ${gib(s.totalBytes)} GiB) | VM pressure: ${pLabel} (level=${s.pressureLevel})`,
-    `Swap: ${gib(s.swapUsedBytes)} / ${gib(s.swapTotalBytes)} GiB | Compressor: ${gib(s.compressedBytes)} GiB | Agent tree RSS: ${gib(s.agentRssBytes)} GiB (${s.agentCount} procs)`,
+    detailLine,
   ].join("\n");
 }
