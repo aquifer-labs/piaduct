@@ -91,3 +91,76 @@ test("executeAskUserQuestion returns async_required without calling select on no
   }
   assert.equal(called, 0);
 });
+
+test("executeAskUserQuestion syncs inline decision to itemId when Orca is active and fails open", async () => {
+  const synced = [];
+  const params = {
+    itemId: 206,
+    questions: [
+      {
+        question: "Run bounded A/B?",
+        options: [{ label: "Run", recommended: true }, { label: "Defer" }],
+      },
+    ],
+  };
+  const uiCtx = {
+    hasUI: true,
+    ui: { select: async (_t, choices) => choices[0] },
+  };
+
+  const okRes = await executeAskUserQuestion(params, uiCtx, { turnSource: "human" }, "en", {
+    orcaActive: true,
+    syncItemDecision: async (itemId, comment) => {
+      synced.push({ itemId, comment });
+      return true;
+    },
+  });
+  assert.equal(okRes.answered, true);
+  assert.equal(okRes.syncedItemId, 206);
+  assert.equal(synced.length, 1);
+  assert.equal(synced[0].itemId, 206);
+  assert.match(synced[0].comment, /Inline decision: Run bounded A\/B\? -> Run/);
+
+  // Fails open when sync throws or returns false.
+  const errRes = await executeAskUserQuestion(params, uiCtx, { turnSource: "human" }, "en", {
+    orcaActive: true,
+    syncItemDecision: async () => {
+      throw new Error("orca down");
+    },
+  });
+  assert.equal(errRes.answered, true);
+  assert.equal(errRes.syncedItemId, undefined);
+
+  const falseRes = await executeAskUserQuestion(params, uiCtx, { turnSource: "human" }, "en", {
+    orcaActive: true,
+    syncItemDecision: async () => false,
+  });
+  assert.equal(falseRes.answered, true);
+  assert.equal(falseRes.syncedItemId, undefined);
+
+  // Skips when cancelled, missing itemId, or Orca inactive.
+  let skippedCalls = 0;
+  const skipOpts = {
+    orcaActive: true,
+    syncItemDecision: async () => (++skippedCalls, true),
+  };
+  await executeAskUserQuestion(
+    params,
+    { hasUI: true, ui: { select: async () => undefined } },
+    { turnSource: "human" },
+    "en",
+    skipOpts,
+  );
+  await executeAskUserQuestion(
+    { questions: params.questions },
+    uiCtx,
+    { turnSource: "human" },
+    "en",
+    skipOpts,
+  );
+  await executeAskUserQuestion(params, uiCtx, { turnSource: "human" }, "en", {
+    orcaActive: false,
+    syncItemDecision: async () => (++skippedCalls, true),
+  });
+  assert.equal(skippedCalls, 0);
+});
