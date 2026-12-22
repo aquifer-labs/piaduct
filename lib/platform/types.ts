@@ -23,6 +23,9 @@ export interface OsMemorySnapshot {
   pageouts: number;
   agentRssBytes: number;
   agentCount: number;
+  swapSupported?: boolean;
+  compressedSupported?: boolean;
+  agentRssScope?: "tree" | "process" | "unavailable";
 }
 
 export interface PlatformAdapter {
@@ -95,11 +98,21 @@ export function computeAgentTreeRss(psText: string): { rssBytes: number; count: 
 }
 
 /** Fallback cross-platform OS memory snapshot using standard Node `os` APIs. */
-export function collectGenericOsMemorySnapshot(platform: string = process.platform): OsMemorySnapshot {
+export function collectGenericOsMemorySnapshot(
+  platform: string = process.platform,
+  opts?: { processRssBytes?: number },
+): OsMemorySnapshot {
   const totalBytes = Math.max(os.totalmem(), 1);
   const availableBytes = os.freemem();
   const availablePercent = Math.round((availableBytes / totalBytes) * 100);
   const pressureLevel: OsPressureLevel = availablePercent < 12 ? 4 : availablePercent < 25 ? 2 : 1;
+  const rawRss =
+    opts?.processRssBytes !== undefined
+      ? opts.processRssBytes
+      : typeof process.memoryUsage?.rss === "function"
+        ? process.memoryUsage.rss()
+        : process.memoryUsage().rss;
+  const rssBytes = Number.isFinite(rawRss) && rawRss > 0 ? Math.round(rawRss) : 0;
   return {
     platform,
     totalBytes,
@@ -111,7 +124,10 @@ export function collectGenericOsMemorySnapshot(platform: string = process.platfo
     compressedBytes: 0,
     swapouts: 0,
     pageouts: 0,
-    agentRssBytes: 0,
-    agentCount: 0,
+    agentRssBytes: rssBytes,
+    agentCount: rssBytes > 0 ? 1 : 0,
+    swapSupported: false,
+    compressedSupported: false,
+    agentRssScope: rssBytes > 0 ? "process" : "unavailable",
   };
 }
