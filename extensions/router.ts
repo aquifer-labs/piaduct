@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   resolveHostAdapters,
@@ -7,29 +10,144 @@ import {
   unwrapOrcaEnvelope,
 } from "../lib/hosts/index.ts";
 import {
+  expandEnvAndHome,
   isProviderAllowed,
   type PiaductProfileConfig,
   type RouterMode,
 } from "../lib/profile-config.ts";
 import {
   annotateGoogleInteractionsRetryableError,
+  annotateQuotaFailoverError,
   annotateRetryableStreamError,
   classifyAssistantError,
+  classifyQuotaFailure,
   isGoogleInteractionsStreamFailure,
+  isProviderQuotaExhaustedError,
   isProviderStreamFailure,
   isTransientTransportError,
 } from "../lib/retry-policy.ts";
 
 export {
   annotateGoogleInteractionsRetryableError,
+  annotateQuotaFailoverError,
   annotateRetryableStreamError,
   classifyAssistantError,
+  classifyQuotaFailure,
   isGoogleInteractionsStreamFailure,
+  isProviderQuotaExhaustedError,
   isProviderStreamFailure,
   isTransientTransportError,
   unwrapOpenBotEnvelope,
   unwrapOrcaEnvelope,
 };
+
+export interface ProviderCooldownEntry {
+  until: number;
+  kind: "quota" | "rate_limit";
+  reason: string;
+}
+
+const DEFAULT_QUOTA_COOLDOWN_MINUTES = 360;
+const DEFAULT_RATE_LIMIT_COOLDOWN_MINUTES = 15;
+
+function resolveCooldownStatePath(config: PiaductProfileConfig): string | null {
+  if (process.env.PIADUCT_DISABLE_COOLDOWN_DISK === "1") return null;
+  const configured = config.router?.cooldownStatePath;
+  if (configured === "") return null;
+  if (typeof configured === "string" && configured.trim()) {
+    return expandEnvAndHome(configured.trim()).value;
+  }
+  const safeProfile = config.profileName.replace(/[^A-Za-z0-9._-]+/g, "_");
+  return path.join(os.homedir(), ".local", "state", "piaduct", `provider-cooldowns-${safeProfile}.json`);
+}
+
+function createProviderCooldownStore(config: PiaductProfileConfig) {
+  const memory = new Map<string, ProviderCooldownEntry>();
+
+  const loadAndPrune = (now = Date.now()): Map<string, ProviderCooldownEntry> => {
+    const filePath = resolveCooldownStatePath(config);
+    if (filePath) {
+      try {
+        if (fs.existsSync(filePath)) {
+          const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, ProviderCooldownEntry>;
+          if (raw && typeof raw === "object") {
+            for (const [provider, entry] of Object.entries(raw)) {
+              if (
+                entry &&
+                typeof entry.until === "number" &&
+                (entry.kind === "quota" || entry.kind === "rate_limit") &&
+                entry.until > now
+              ) {
+                const existing = memory.get(provider);
+                if (!existing || entry.until > existing.until) {
+                  memory.set(provider, entry);
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Fail-open on corrupt or unreadable cooldown state files.
+      }
+    }
+    for (const [provider, entry] of memory.entries()) {
+      if (entry.until <= now) memory.delete(provider);
+    }
+    return memory;
+  };
+
+  const persist = () => {
+    const filePath = resolveCooldownStatePath(config);
+    if (!filePath) return;
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const obj: Record<string, ProviderCooldownEntry> = {};
+      for (const [k, v] of memory.entries()) obj[k] = v;
+      fs.writeFileSync(filePath, JSON.stringify(obj, null, 2), "utf8");
+    } catch {
+      // Fail-open if state directory is not writable.
+    }
+  };
+
+  return {
+    active(now = Date.now()): Set<string> {
+      return new Set(loadAndPrune(now).keys());
+    },
+    entries(now = Date.now()): Array<[string, ProviderCooldownEntry]> {
+      return Array.from(loadAndPrune(now).entries());
+    },
+    record(
+      provider: string,
+      kind: "quota" | "rate_limit",
+      reason: string,
+      now = Date.now(),
+    ): number {
+      loadAndPrune(now);
+      const mins =
+        kind === "quota"
+          ? Math.max(1, config.router?.quotaCooldownMinutes ?? DEFAULT_QUOTA_COOLDOWN_MINUTES)
+          : Math.max(1, config.router?.rateLimitCooldownMinutes ?? DEFAULT_RATE_LIMIT_COOLDOWN_MINUTES);
+      memory.set(provider, {
+        until: now + mins * 60_000,
+        kind,
+        reason: reason.slice(0, 240),
+      });
+      persist();
+      return mins;
+    },
+    clear() {
+      memory.clear();
+      const filePath = resolveCooldownStatePath(config);
+      if (filePath) {
+        try {
+          if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+        } catch {
+          // Fail-open.
+        }
+      }
+    },
+  };
+}
 
 export interface CandidateSpec {
   provider: string;
@@ -507,6 +625,7 @@ export function selectRoute(params: {
   previousTransientRetryKey?: string | null;
   previousTransientRetryCount?: number;
   previousFailedModels?: readonly string[];
+  cooledDownProviders?: ReadonlySet<string>;
   registry: MinimalModelRegistry;
   config: PiaductProfileConfig;
 }): RouteCandidateResult {
@@ -521,6 +640,7 @@ export function selectRoute(params: {
     previousTransientRetryKey = null,
     previousTransientRetryCount,
     previousFailedModels,
+    cooledDownProviders,
     registry,
     config,
   } = params;
@@ -539,10 +659,14 @@ export function selectRoute(params: {
         }
       : config;
 
-  // 1. Preserve prompt cache during tool-loop continuations if previous physical model is still permitted.
+  // 1. Preserve prompt cache during tool-loop continuations if previous physical model is still permitted and not in cooldown.
   if (reason !== "user" && reason !== "retry" && previous?.model?.provider) {
     const prevAllowed = isProviderAllowed(previous.model.provider, effectivePolicy);
-    if (prevAllowed.allowed && modelHasAuth(registry, previous.model)) {
+    if (
+      prevAllowed.allowed &&
+      !cooledDownProviders?.has(previous.model.provider) &&
+      modelHasAuth(registry, previous.model)
+    ) {
       return {
         provider: previous.model.provider,
         modelId: previous.model.id || "",
@@ -565,6 +689,7 @@ export function selectRoute(params: {
   const tryList = (opts: {
     skipFailed: boolean;
     skipFailedProvider?: boolean;
+    skipCooledDown?: boolean;
   }): RouteCandidateResult | undefined => {
     for (const c of candidates) {
       const key = `${c.provider}/${c.modelId}`;
@@ -572,6 +697,9 @@ export function selectRoute(params: {
         continue;
       }
       if (opts.skipFailedProvider && failedProvider && c.provider === failedProvider) {
+        continue;
+      }
+      if (opts.skipCooledDown && cooledDownProviders?.has(c.provider)) {
         continue;
       }
       if (!isProviderAllowed(c.provider, effectivePolicy).allowed) {
@@ -600,7 +728,9 @@ export function selectRoute(params: {
   const retrySameModel = isTransient && prevCount < maxSameModelRetries;
 
   if (retrySameModel) {
-    const pickedTransient = tryList({ skipFailed: false });
+    const pickedTransient =
+      tryList({ skipFailed: false, skipCooledDown: true }) ??
+      tryList({ skipFailed: false, skipCooledDown: false });
     if (pickedTransient) {
       const pickedKey = `${pickedTransient.provider}/${pickedTransient.modelId}`;
       const keptSame = pickedKey === failedKey;
@@ -612,13 +742,24 @@ export function selectRoute(params: {
     }
   }
 
-  // On mid-turn provider stream failures, prefer another compliant provider before another same-provider model.
+  // On mid-turn provider stream or quota/rate-limit failures, prefer another compliant non-cooled-down provider first.
   const isStreamFailure =
     reason === "retry" && Boolean(failedKey) && isProviderStreamFailure(errMsg);
+  const isQuotaFail =
+    reason === "retry" && Boolean(failedKey) && isProviderQuotaExhaustedError(errMsg);
+  const preferOtherProvider = isStreamFailure || isQuotaFail;
   const picked =
-    (isStreamFailure
-      ? tryList({ skipFailed: true, skipFailedProvider: true }) ?? tryList({ skipFailed: true })
-      : tryList({ skipFailed: reason === "retry" })) ?? tryList({ skipFailed: false });
+    reason === "retry"
+      ? (preferOtherProvider
+          ? tryList({ skipFailed: true, skipFailedProvider: true, skipCooledDown: true }) ??
+            tryList({ skipFailed: true, skipCooledDown: true }) ??
+            tryList({ skipFailed: true, skipFailedProvider: true, skipCooledDown: false }) ??
+            tryList({ skipFailed: true, skipCooledDown: false })
+          : tryList({ skipFailed: true, skipCooledDown: true }) ??
+            tryList({ skipFailed: true, skipCooledDown: false })) ??
+        tryList({ skipFailed: false, skipCooledDown: false })
+      : tryList({ skipFailed: false, skipCooledDown: true }) ??
+        tryList({ skipFailed: false, skipCooledDown: false });
   if (picked) {
     return {
       ...picked,
@@ -627,14 +768,22 @@ export function selectRoute(params: {
     };
   }
 
-  // Last resort: pick any authenticated & policy-allowed model EXCEPT the manual-only judge model (skipping failed models first).
+  // Last resort: pick any authenticated & policy-allowed model EXCEPT the manual-only judge model
+  // (preferring non-cooled-down providers and skipping failed models first).
   if (typeof registry.getAvailable === "function") {
-    for (const skipFailedInFallback of [true, false]) {
+    for (const [skipFailedInFallback, skipCooledInFallback] of [
+      [true, true],
+      [true, false],
+      [false, false],
+    ] as const) {
       for (const m of registry.getAvailable()) {
         if (mode !== "judge" && m.id === judgeModel) {
           continue;
         }
         if (skipFailedInFallback && failedSet.has(`${m.provider}/${m.id}`)) {
+          continue;
+        }
+        if (skipCooledInFallback && cooledDownProviders?.has(m.provider)) {
           continue;
         }
         if (isProviderAllowed(m.provider, effectivePolicy).allowed) {
@@ -695,11 +844,14 @@ export function registerPiaductRouter(
   let triageOverride: boolean | undefined;
   let streamRecoveryAttempts = 0;
   let transportAnnotationAttempts = 0;
+  let quotaFailoverAttempts = 0;
   const failedModelsThisRun = new Set<string>();
+  const cooldownStore = createProviderCooldownStore(config);
 
   const resetRecoveryState = () => {
     streamRecoveryAttempts = 0;
     transportAnnotationAttempts = 0;
+    quotaFailoverAttempts = 0;
     failedModelsThisRun.clear();
   };
 
@@ -752,7 +904,20 @@ export function registerPiaductRouter(
       return;
     }
     const annotated = annotateRetryableStreamError(msg);
-    if (!annotated) return;
+    if (!annotated) {
+      const quotaAnnotated = annotateQuotaFailoverError(msg);
+      if (!quotaAnnotated) return;
+      const failedProvider =
+        (typeof msg.provider === "string" && msg.provider) || turnCtx?.lastProvider;
+      if (failedProvider) {
+        cooldownStore.record(failedProvider, quotaAnnotated.kind, String(msg.errorMessage || ""));
+      }
+      if (quotaFailoverAttempts >= 2) {
+        return;
+      }
+      quotaFailoverAttempts += 1;
+      return { message: quotaAnnotated.message };
+    }
     const cfg = effectiveConfig();
     if (annotated.kind === "provider_stream_failure") {
       const maxStreamRecoveries = Math.min(
@@ -852,6 +1017,19 @@ export function registerPiaductRouter(
           failedModelsThisRun.add(`${failedModel.provider}/${failedModel.id}`);
         }
       }
+      const failedErr = (request.failed as any)?.message?.errorMessage;
+      const failedProvider = (request.failed as any)?.model?.provider;
+      let recordedCooldownMinutes: number | null = null;
+      if (request.reason === "retry" && failedProvider && isProviderQuotaExhaustedError(failedErr)) {
+        const quotaKind = classifyQuotaFailure(failedErr);
+        if (quotaKind) {
+          recordedCooldownMinutes = cooldownStore.record(
+            failedProvider,
+            quotaKind,
+            String(failedErr || ""),
+          );
+        }
+      }
       const picked = selectRoute({
         mode: routeMode,
         reason: request.reason,
@@ -859,14 +1037,26 @@ export function registerPiaductRouter(
         virtualThinking: routeThinking,
         previous: request.previous as any,
         failed: request.failed as any,
-        failedErrorMessage: (request.failed as any)?.message?.errorMessage,
+        failedErrorMessage: failedErr,
         previousTransientRetryKey: prevRetryKey,
         previousTransientRetryCount: prevRetryCount,
         previousFailedModels:
           request.reason === "retry" ? Array.from(failedModelsThisRun) : undefined,
+        cooledDownProviders: cooldownStore.active(),
         registry: ctx.modelRegistry as MinimalModelRegistry,
         config: cfg,
       });
+      if (
+        request.reason === "retry" &&
+        failedProvider &&
+        picked.provider !== failedProvider &&
+        recordedCooldownMinutes !== null
+      ) {
+        ctx.ui?.notify?.(
+          `Piaduct: ${failedProvider} quota/rate-limit hit — failing over to ${picked.provider}/${picked.modelId} (cooldown ${recordedCooldownMinutes}m; /router reset-cooldown to retry)`,
+          "warning",
+        );
+      }
       if (turnCtx) turnCtx.lastProvider = picked.provider;
       const nextRetryKey = picked.nextTransientRetryKey ?? null;
       const nextRetryCount = picked.nextTransientRetryCount ?? (nextRetryKey ? 1 : 0);
@@ -882,7 +1072,7 @@ export function registerPiaductRouter(
 
   pi.registerCommand("router", {
     description:
-      "Show or switch Piaduct routing mode: google | api | hybrid | codex | orchestrator | judge | local [model] | triage on|off | status",
+      "Show or switch Piaduct routing mode: google | api | hybrid | codex | orchestrator | judge | local [model] | triage on|off | reset-cooldown | status",
     getArgumentCompletions(prefix) {
       const p = prefix.trim().toLowerCase();
       const opts = [
@@ -895,6 +1085,7 @@ export function registerPiaductRouter(
         "local",
         "triage on",
         "triage off",
+        "reset-cooldown",
         "status",
       ].filter((x) => x.startsWith(p));
       return opts.length ? opts.map((value) => ({ value, label: value })) : null;
@@ -905,13 +1096,24 @@ export function registerPiaductRouter(
       const rest = tokens.slice(1).join(" ").trim();
       const cfg = effectiveConfig();
 
+      if (arg === "reset-cooldown") {
+        cooldownStore.clear();
+        ctx.ui?.notify?.("Piaduct provider cooldowns cleared.", "info");
+        return;
+      }
+
       if (!arg || arg === "status") {
         const blocked = (cfg.blockedProviders || []).join(", ") || "none";
         const triage = cfg.router?.triageEnabled
           ? `on (${cfg.router?.triageModel || cfg.router?.localModel || "local"})`
           : "off";
+        const now = Date.now();
+        const activeCooldowns = cooldownStore
+          .entries(now)
+          .map(([prov, e]) => `${prov}:${Math.max(1, Math.ceil((e.until - now) / 60_000))}m`);
+        const cooldownSummary = activeCooldowns.length ? `[${activeCooldowns.join(", ")}]` : "none";
         ctx.ui?.notify?.(
-          `Piaduct router: profile=${cfg.profileName} (${cfg.profileKind}), mode=${activeMode}, localModel=${cfg.router?.localModel || "qwen3.5-9b"}, triage=${triage}, blockedProviders=[${blocked}]`,
+          `Piaduct router: profile=${cfg.profileName} (${cfg.profileKind}), mode=${activeMode}, localModel=${cfg.router?.localModel || "qwen3.5-9b"}, triage=${triage}, cooldowns=${cooldownSummary}, blockedProviders=[${blocked}]`,
           "info",
         );
         return;
