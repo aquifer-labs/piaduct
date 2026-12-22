@@ -2,6 +2,7 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isProviderAllowed, type PiaductProfileConfig } from "../lib/profile-config.ts";
+import { discoverLiveSkills } from "./usage-tracker.ts";
 
 export const CURATED_PSTACK_SKILLS: readonly string[] = [
   "architect",
@@ -21,7 +22,24 @@ export const CURATED_PSTACK_SKILLS: readonly string[] = [
   "reflect",
 ];
 
-export function formatRoleMatrix(config: PiaductProfileConfig): string {
+export function formatRoleMatrix(
+  config: PiaductProfileConfig,
+  opts?: { activeSkills?: readonly string[] },
+): string {
+  const managed = config.launcher?.managed === true;
+  if (managed) {
+    const activeSkills = opts?.activeSkills ?? [];
+    const customDesc = config.launcher?.roleDescription;
+    if (customDesc) {
+      const descLines = Array.isArray(customDesc) ? customDesc : [customDesc];
+      return [
+        `Piaduct role map (profile: ${config.profileName}, launcher-managed):`,
+        ...descLines.map((line) => `  ${line}`),
+        `  active skills (${activeSkills.length})                 : ${activeSkills.length ? activeSkills.join(", ") : "none"}`,
+      ].join("\n");
+    }
+  }
+
   const r = config.router || {};
   const primary = r.primaryProvider || "google-ai-ultra";
   const primaryAllowed =
@@ -46,15 +64,19 @@ export function formatRoleMatrix(config: PiaductProfileConfig): string {
     ? `${primary}/${r.primaryFastModel || "gemini-3.5-flash-lite"}:low | ${r.localProvider || "lmstudio"}/${r.localModel || "qwen3.5-9b"}`
     : `${workerProv}/${workerLuna}:medium | ${r.localProvider || "lmstudio"}/${r.localModel || "qwen3.5-9b"}`;
 
+  const skillsLine = managed
+    ? `  active skills (${(opts?.activeSkills ?? []).length})                 : ${(opts?.activeSkills ?? []).length ? (opts?.activeSkills ?? []).join(", ") : "none"}`
+    : `  curated pstack skills (${CURATED_PSTACK_SKILLS.length})         : ${CURATED_PSTACK_SKILLS.join(", ")}`;
+
   return [
-    `Piaduct role map (profile: ${config.profileName}):`,
+    `Piaduct role map (profile: ${config.profileName}${managed ? ", launcher-managed" : ""}):`,
     `  orchestrator / architect / review  : ${orchestrator}`,
     `  daily / google-worker              : ${daily}`,
     `  executor / codex-worker            : ${executor}`,
     `  structured / mid-fast worker       : ${structured}`,
     `  judge / deep-research (manual)     : ${judge}`,
     `  fast / triage / local              : ${fast}`,
-    `  curated pstack skills (${CURATED_PSTACK_SKILLS.length})         : ${CURATED_PSTACK_SKILLS.join(", ")}`,
+    skillsLine,
   ].join("\n");
 }
 
@@ -62,13 +84,19 @@ export function registerPiaductPstackRoles(
   pi: ExtensionAPI,
   config: PiaductProfileConfig,
 ): void {
-  if (Array.isArray(config.modules) && !config.modules.includes("software-engineering")) {
+  if (
+    config.launcher?.managed !== true &&
+    Array.isArray(config.modules) &&
+    !config.modules.includes("software-engineering")
+  ) {
     return;
   }
   pi.registerCommand("piaduct-roles", {
     description: "Show Piaduct model-to-role mapping and curated pstack skill subset",
     async handler(_args, ctx) {
-      ctx.ui?.notify?.(formatRoleMatrix(config), "info");
+      const activeSkills =
+        config.launcher?.managed === true ? discoverLiveSkills(pi) : undefined;
+      ctx.ui?.notify?.(formatRoleMatrix(config, activeSkills ? { activeSkills } : undefined), "info");
     },
   });
 }

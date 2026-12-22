@@ -85,11 +85,11 @@ export function resolveUsageFilePath(
   return path.join(os.homedir(), ".local", "state", "piaduct", `usage-${safeProfile}.json`);
 }
 
-/** Extract skill directory name from `.../skills/<name>/SKILL.md` paths. */
+/** Extract skill directory name from flat or grouped `.../skills/.../<name>/SKILL.md` paths (`/` or `\`). */
 export function extractSkillNameFromPath(filePath: string): string | undefined {
   if (!filePath) return undefined;
   const norm = filePath.replace(/\\/g, "/").trim();
-  const match = /(?:^|\/)skills\/([a-zA-Z0-9._-]+)\/SKILL\.md$/i.exec(norm);
+  const match = /(?:^|\/)skills\/(?:[a-zA-Z0-9._-]+\/)*([a-zA-Z0-9._-]+)\/SKILL\.md$/i.exec(norm);
   return match?.[1];
 }
 
@@ -381,15 +381,102 @@ export function formatQuotaUsageReport(params: {
   ].join("\n");
 }
 
-function extractSkillMentionsFromPrompt(prompt: string): string[] {
+/** Extract invoked skill names from a prompt, counting Pi expanded `<skill>` blocks once and ignoring body examples. */
+export function extractSkillMentionsFromPrompt(prompt: string): string[] {
   if (!prompt) return [];
   const found = new Set<string>();
+  const skillBlockRe = /<skill\b([^>]*)>[\s\S]*?<\/skill>/gi;
+  let outside = prompt.replace(skillBlockRe, (_whole, attrs: string) => {
+    const nameMatch = /\bname\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(attrs || "");
+    const rawName = (nameMatch?.[1] ?? nameMatch?.[2] ?? "").trim();
+    if (rawName) {
+      found.add(rawName);
+      return " ";
+    }
+    const locMatch = /\blocation\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(attrs || "");
+    const fromLoc = extractSkillNameFromPath(locMatch?.[1] ?? locMatch?.[2] ?? "");
+    if (fromLoc) found.add(fromLoc);
+    return " ";
+  });
+
+  // Also ignore unclosed <skill ...> headers gracefully if truncated
+  outside = outside.replace(/<skill\b[^>]*>[\s\S]*$/i, (tail) => {
+    const headEnd = tail.indexOf(">");
+    const attrs = headEnd >= 0 ? tail.slice(0, headEnd) : "";
+    const nameMatch = /\bname\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(attrs);
+    const rawName = (nameMatch?.[1] ?? nameMatch?.[2] ?? "").trim();
+    if (rawName) found.add(rawName);
+    return " ";
+  });
+
   const slashRe = /(?:^|\s)\/skill:([a-zA-Z0-9._-]+)/g;
-  const pathRe = /skills\/([a-zA-Z0-9._-]+)\/SKILL\.md\b/gi;
+  const pathRe = /skills[\\/](?:[a-zA-Z0-9._-]+[\\/])*([a-zA-Z0-9._-]+)[\\/]SKILL\.md\b/gi;
   let m: RegExpExecArray | null;
-  while ((m = slashRe.exec(prompt)) !== null) found.add(m[1]);
-  while ((m = pathRe.exec(prompt)) !== null) found.add(m[1]);
+  while ((m = slashRe.exec(outside)) !== null) found.add(m[1]);
+  while ((m = pathRe.exec(outside)) !== null) found.add(m[1]);
   return [...found];
+}
+
+/** Discover active skill names from Pi's live command registry (`source === "skill"`). */
+export function discoverLiveSkills(pi: Partial<ExtensionAPI>): string[] {
+  const raw = (pi as { getCommands?: () => unknown }).getCommands?.();
+  if (!Array.isArray(raw)) return [];
+  const names = new Set<string>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const cmd = entry as { name?: unknown; source?: unknown };
+    if (cmd.source !== "skill" || typeof cmd.name !== "string") continue;
+    const clean = cmd.name.trim().replace(/^skill:/i, "");
+    if (clean) names.add(clean);
+  }
+  return [...names].sort();
+}
+
+/** Discover active MCP server names from Pi's live registry and tool list, deduplicating `-`/`_` aliases. */
+export function discoverLiveMcpServers(pi: Partial<ExtensionAPI>): string[] {
+  const canonicalByNorm = new Map<string, string>();
+  const addServer = (rawName: string): void => {
+    const clean = rawName.trim();
+    if (!clean) return;
+    const norm = clean.toLowerCase().replace(/-/g, "_");
+    if (!canonicalByNorm.has(norm)) canonicalByNorm.set(norm, clean);
+  };
+
+  const rawServers = (pi as { getMcpServers?: () => unknown }).getMcpServers?.();
+  const ingestEntry = (name: string, meta: unknown): void => {
+    if (meta && typeof meta === "object" && (meta as { enabled?: unknown }).enabled === false) return;
+    addServer(name);
+  };
+  if (Array.isArray(rawServers)) {
+    for (const item of rawServers) {
+      if (typeof item === "string") ingestEntry(item, undefined);
+      else if (item && typeof item === "object") {
+        const entry = item as { name?: unknown; id?: unknown };
+        const name = typeof entry.name === "string" ? entry.name : typeof entry.id === "string" ? entry.id : "";
+        ingestEntry(name, item);
+      }
+    }
+  } else if (rawServers instanceof Map) {
+    for (const [k, v] of rawServers.entries()) ingestEntry(String(k), v);
+  } else if (rawServers && typeof rawServers === "object") {
+    for (const [k, v] of Object.entries(rawServers as Record<string, unknown>)) ingestEntry(k, v);
+  }
+
+  const rawTools = (pi as { getAllTools?: () => unknown }).getAllTools?.();
+  if (Array.isArray(rawTools)) {
+    for (const tool of rawTools) {
+      const name =
+        typeof tool === "string"
+          ? tool
+          : tool && typeof tool === "object" && typeof (tool as { name?: unknown }).name === "string"
+            ? (tool as { name: string }).name
+            : "";
+      const ref = extractMcpToolRef(name);
+      if (ref) addServer(ref.server);
+    }
+  }
+
+  return [...canonicalByNorm.values()].sort();
 }
 
 function readInstalledNames(config: PiaductProfileConfig): {
@@ -440,6 +527,7 @@ export function registerPiaductUsageTracker(
 
   const usagePath = resolveUsageFilePath(config.profileName);
   const store = loadUsageStore(usagePath, config.profileName);
+  const collectCommandSignatures = config.launcher?.collectCommandSignatures !== false;
   const pendingBash = new Map<string, string>();
   let dirty = false;
 
@@ -483,11 +571,15 @@ export function registerPiaductUsageTracker(
     if (event.toolName === "bash" || event.toolName === "powershell") {
       const cmd = typeof input.command === "string" ? input.command : "";
       if (!cmd) return;
-      if (event.toolCallId) pendingBash.set(event.toolCallId, cmd);
-      const skillRe = /[^\s"'`]*skills\/([a-zA-Z0-9._-]+)\/SKILL\.md\b/gi;
+      if (collectCommandSignatures && event.toolCallId) pendingBash.set(event.toolCallId, cmd);
+      const skillRe = /[^\s"'`]*skills[\\/](?:[a-zA-Z0-9._-]+[\\/])*([a-zA-Z0-9._-]+)[\\/]SKILL\.md\b/gi;
+      const seenSkills = new Set<string>();
       let m: RegExpExecArray | null;
       while ((m = skillRe.exec(cmd)) !== null) {
-        record({ kind: "skill", name: m[1] });
+        if (!seenSkills.has(m[1])) {
+          seenSkills.add(m[1]);
+          record({ kind: "skill", name: m[1] });
+        }
       }
     }
   });
@@ -498,7 +590,7 @@ export function registerPiaductUsageTracker(
       pendingBash.get(event.toolCallId) ||
       (typeof event.input?.command === "string" ? event.input.command : "");
     if (event.toolCallId) pendingBash.delete(event.toolCallId);
-    if (event.isError || !cmd) return;
+    if (!collectCommandSignatures || event.isError || !cmd) return;
     const sig = extractCommandSignature(cmd);
     if (sig) record({ kind: "command", signature: sig });
   });
@@ -533,7 +625,18 @@ export function registerPiaductUsageTracker(
       handler: async (args, ctx) => {
         const parsedDays = Number.parseInt(String(args || "").trim(), 10);
         const staleDays = Number.isFinite(parsedDays) && parsedDays > 0 ? parsedDays : 30;
-        const { installedSkills, configuredMcpServers } = readInstalledNames(config);
+        const fallback = readInstalledNames(config);
+        const managed = config.launcher?.managed === true;
+        const installedSkills =
+          managed && typeof (pi as { getCommands?: unknown }).getCommands === "function"
+            ? discoverLiveSkills(pi)
+            : fallback.installedSkills;
+        const configuredMcpServers =
+          managed &&
+          (typeof (pi as { getMcpServers?: unknown }).getMcpServers === "function" ||
+            typeof (pi as { getAllTools?: unknown }).getAllTools === "function")
+            ? discoverLiveMcpServers(pi)
+            : fallback.configuredMcpServers;
         const report = formatUsageAuditReport({
           store,
           installedSkills,
