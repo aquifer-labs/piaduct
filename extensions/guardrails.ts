@@ -498,6 +498,14 @@ export function runExternalPreToolHooks(params: {
   return { block: false, action: "allow" };
 }
 
+export type ShellApprovalMode = "profile" | "confirm-shell";
+
+/** True for interactive shell execution tools (`bash` or `powershell`). */
+export function isShellToolName(toolName: string): boolean {
+  const lower = toolName.trim().toLowerCase();
+  return lower === "bash" || lower === "powershell";
+}
+
 export function registerPiaductGuardrails(
   pi: ExtensionAPI,
   config: PiaductProfileConfig,
@@ -519,6 +527,18 @@ export function registerPiaductGuardrails(
   let warnedOnce = false;
   // Reset every run so "Allow <rule> for this run" never leaks across user runs or into automations.
   const runAllowedRules = new Set<string>();
+  let shellApprovalMode: ShellApprovalMode = "profile";
+
+  const syncApprovalStatus = (ctx: ExtensionContext) => {
+    try {
+      ctx.ui?.setStatus?.(
+        "piaduct-approvals",
+        shellApprovalMode === "confirm-shell" ? "approvals: shell" : undefined,
+      );
+    } catch {
+      // ignore
+    }
+  };
 
   const checkActiveProvider = (ctx: ExtensionContext) => {
     const provider = ctx.model?.provider;
@@ -544,7 +564,9 @@ export function registerPiaductGuardrails(
   };
 
   pi.on("session_start", async (_event, ctx) => {
+    shellApprovalMode = "profile";
     runAllowedRules.clear();
+    syncApprovalStatus(ctx);
     if (!warnedOnce && allWarnings.length > 0) {
       warnedOnce = true;
       for (const w of allWarnings) {
@@ -552,6 +574,12 @@ export function registerPiaductGuardrails(
       }
     }
     checkActiveProvider(ctx);
+  });
+
+  pi.on("session_shutdown" as any, async (_event, ctx) => {
+    shellApprovalMode = "profile";
+    runAllowedRules.clear();
+    if (ctx) syncApprovalStatus(ctx);
   });
 
   pi.on("agent_start", async () => {
@@ -635,6 +663,66 @@ export function registerPiaductGuardrails(
     return undefined;
   };
 
+  if (typeof pi.registerCommand === "function") {
+    pi.registerCommand("approvals", {
+      description: "Inspect or toggle session-only extra shell confirmations: /approvals [status|shell|profile]",
+      handler: async (args, ctx) => {
+        const raw = String(args || "").trim().toLowerCase();
+        if (!raw || raw === "status") {
+          const msg =
+            shellApprovalMode === "confirm-shell"
+              ? t("guard.approvals_status_shell")
+              : t("guard.approvals_status_profile");
+          ctx.ui?.notify?.(msg, "info");
+          return;
+        }
+
+        let target: ShellApprovalMode | undefined;
+        if (raw === "shell" || raw === "on" || raw === "strict" || raw === "confirm" || raw === "confirm-shell") {
+          target = "confirm-shell";
+        } else if (raw === "profile" || raw === "off" || raw === "default" || raw === "reset") {
+          target = "profile";
+        }
+        if (!target) {
+          ctx.ui?.notify?.(t("guard.approvals_usage"), "warning");
+          return;
+        }
+
+        const extCtx = ctx as ExtensionContext & {
+          mode?: string;
+          isIdle?: () => boolean;
+          isProjectTrusted?: () => boolean;
+        };
+        if (
+          isNonInteractiveTurn(turnCtx?.turnSource, process.env) ||
+          !extCtx?.hasUI ||
+          extCtx.mode === "print" ||
+          extCtx.mode === "json"
+        ) {
+          ctx.ui?.notify?.(t("guard.approvals_reject_non_interactive"), "error");
+          return;
+        }
+        if (typeof extCtx.isIdle === "function" && !extCtx.isIdle()) {
+          ctx.ui?.notify?.(t("guard.approvals_reject_busy"), "warning");
+          return;
+        }
+        if (typeof extCtx.isProjectTrusted === "function" && !extCtx.isProjectTrusted()) {
+          ctx.ui?.notify?.(t("guard.approvals_reject_untrusted"), "error");
+          return;
+        }
+
+        // Clear cached per-run grants whenever switching approval mode so nothing carries over.
+        runAllowedRules.clear();
+        shellApprovalMode = target;
+        syncApprovalStatus(ctx);
+        ctx.ui?.notify?.(
+          target === "confirm-shell" ? t("guard.approvals_set_shell") : t("guard.approvals_set_profile"),
+          "info",
+        );
+      },
+    });
+  }
+
   pi.on("tool_call", async (event: ToolCallEvent, ctx) => {
     const input = (event.input || {}) as Record<string, unknown>;
     const verdict = evaluateToolCall({
@@ -650,6 +738,7 @@ export function registerPiaductGuardrails(
         : { block: true, reason: verdict.reason, terminate: true };
     }
 
+    let promptedByGuard = false;
     if (nativeLoaded) {
       const nativeVerdict = evaluateNativeGuard({
         toolName: event.toolName,
@@ -662,6 +751,7 @@ export function registerPiaductGuardrails(
         return { block: true, reason: nativeVerdict.reason };
       }
       if (nativeVerdict.action === "ask") {
+        promptedByGuard = true;
         const res = await handleAskDecision(event, input, ctx, nativeVerdict);
         if (res) return res;
       }
@@ -677,7 +767,26 @@ export function registerPiaductGuardrails(
       return { block: true, reason: hookVerdict.reason };
     }
     if (hookVerdict.action === "ask") {
+      promptedByGuard = true;
       const res = await handleAskDecision(event, input, ctx, hookVerdict);
+      if (res) return res;
+    }
+
+    if (
+      !promptedByGuard &&
+      shellApprovalMode === "confirm-shell" &&
+      isShellToolName(event.toolName) &&
+      typeof input.command === "string" &&
+      input.command.trim().length > 0
+    ) {
+      const extraAskMode = effectiveCfg.nativeGuard?.askBehavior === "confirm" ? "confirm" : "select";
+      const res = await handleAskDecision(event, input, ctx, {
+        hookToolName: normalizeHookToolName(event.toolName),
+        askMode: extraAskMode,
+        onceOnly: false,
+        ruleKey: "session-shell-confirm",
+        reason: t("guard.extra_shell_confirm"),
+      });
       if (res) return res;
     }
   });
