@@ -7,8 +7,11 @@ import path from "node:path";
 import test from "node:test";
 import {
   createEmptyUsageStore,
+  discoverLiveMcpServers,
+  discoverLiveSkills,
   extractCommandSignature,
   extractMcpToolRef,
+  extractSkillMentionsFromPrompt,
   extractSkillNameFromPath,
   formatQuotaUsageReport,
   formatUsageAuditReport,
@@ -16,7 +19,8 @@ import {
   recordUsageEvent,
   registerPiaductUsageTracker,
 } from "../extensions/usage-tracker.ts";
-import { defaultProfileConfig } from "../lib/profile-config.ts";
+import { formatRoleMatrix, registerPiaductPstackRoles } from "../extensions/pstack-roles.ts";
+import { defaultProfileConfig, loadProfileConfig } from "../lib/profile-config.ts";
 
 test("usage-tracker extractors parse skills, MCP tools, and sanitized command signatures", () => {
   assert.equal(extractSkillNameFromPath("/tmp/profile/skills/handoff/SKILL.md"), "handoff");
@@ -234,6 +238,124 @@ test("recordModelUsage and /quota-usage aggregate per-model tokens, cache hits, 
   } finally {
     if (prevUsageFile === undefined) delete process.env.PIADUCT_USAGE_FILE;
     else process.env.PIADUCT_USAGE_FILE = prevUsageFile;
+    if (prevSubagent === undefined) delete process.env.PIADUCT_SUBAGENT;
+    else process.env.PIADUCT_SUBAGENT = prevSubagent;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("launcher-managed mode discovers live skills and MCPs, shows active role view, and preserves command counters", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "piaduct-managed-test-"));
+  const usageFile = path.join(tmpDir, "usage-managed.json");
+  const emptyAgentDir = path.join(tmpDir, "empty-agent");
+  fs.mkdirSync(emptyAgentDir, { recursive: true });
+  fs.writeFileSync(
+    usageFile,
+    JSON.stringify({
+      version: 1,
+      profile: "managed",
+      updatedAt: "2026-12-20T00:00:00Z",
+      mcpServers: {},
+      skills: {},
+      commandPatterns: { "git status": { calls: 6, lastUsedAt: "2026-12-20T00:00:00Z" } },
+      modelUsage: {},
+      dailyModelUsage: {},
+    }),
+  );
+
+  // Grouped skill paths with both POSIX and Windows separators
+  assert.equal(extractSkillNameFromPath("/tmp/ext/skills/team/deploy/SKILL.md"), "deploy");
+  assert.equal(extractSkillNameFromPath("C:\\ext\\skills\\team\\sub\\audit\\SKILL.md"), "audit");
+
+  // Expanded Pi <skill> block counts the invoked skill once and ignores body examples
+  const expanded = [
+    '<skill name="alpha" location="C:\\ext\\skills\\team\\alpha\\SKILL.md">',
+    "Example invocation: /skill:beta or /skill:alpha",
+    "See also skills/team/gamma/SKILL.md and C:\\ext\\skills\\group\\delta\\SKILL.md",
+    "</skill>",
+    "Please run this now.",
+  ].join("\n");
+  assert.deepEqual(extractSkillMentionsFromPrompt(expanded), ["alpha"]);
+
+  const prevUsageFile = process.env.PIADUCT_USAGE_FILE;
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const prevSubagent = process.env.PIADUCT_SUBAGENT;
+  process.env.PIADUCT_USAGE_FILE = usageFile;
+  process.env.PI_CODING_AGENT_DIR = emptyAgentDir;
+  delete process.env.PIADUCT_SUBAGENT;
+
+  try {
+    const cfg = loadProfileConfig({
+      PIADUCT_PROFILE: "managed",
+      PIADUCT_LAUNCHER_MANAGED: "1",
+      PIADUCT_COLLECT_COMMAND_SIGNATURES: "0",
+      PIADUCT_LAUNCHER_ROLE_DESCRIPTION: "primary: launcher-assigned model",
+    }).config;
+    assert.equal(cfg.launcher?.managed, true);
+    assert.equal(cfg.launcher?.collectCommandSignatures, false);
+    assert.equal(cfg.router?.primaryDailyModel, "gemini-4-helium", "routing must stay unchanged");
+
+    const handlers = new Map();
+    const commands = new Map();
+    const fakePi = {
+      on: (ev, fn) => handlers.set(ev, fn),
+      registerCommand: (name, spec) => commands.set(name, spec),
+      getCommands: () => [
+        { name: "skill:ext-alpha", source: "skill" },
+        { name: "second-opinion", source: "extension" },
+      ],
+      getMcpServers: () => [{ name: "runtime-hub", enabled: true }],
+      getAllTools: () => [{ name: "mcp__runtime_hub__search" }],
+    };
+
+    assert.deepEqual(discoverLiveSkills(fakePi), ["ext-alpha"]);
+    assert.deepEqual(discoverLiveMcpServers(fakePi), ["runtime-hub"]);
+
+    registerPiaductUsageTracker(fakePi, cfg);
+    registerPiaductPstackRoles(fakePi, cfg);
+
+    // Invoke expanded skill and a new bash command; existing counter stays, new command is not recorded
+    await handlers.get("before_agent_start")({ prompt: expanded });
+    await handlers.get("tool_call")({
+      toolCallId: "tc-win",
+      toolName: "powershell",
+      input: { command: "Get-Content C:\\repo\\skills\\team\\ops\\SKILL.md" },
+    });
+    await handlers.get("tool_result")({
+      toolCallId: "tc-win",
+      toolName: "powershell",
+      isError: false,
+      content: [],
+    });
+    await handlers.get("agent_end")();
+
+    const saved = JSON.parse(fs.readFileSync(usageFile, "utf8"));
+    assert.equal(saved.skills.alpha.calls, 1);
+    assert.equal(saved.skills.beta, undefined);
+    assert.equal(saved.skills.gamma, undefined);
+    assert.equal(saved.skills.ops.calls, 1);
+    assert.equal(saved.commandPatterns["git status"].calls, 6);
+    assert.equal(Object.keys(saved.commandPatterns).length, 1);
+
+    const auditNotes = [];
+    await commands.get("usage-audit").handler("", { ui: { notify: (msg) => auditNotes.push(msg) } });
+    assert.match(auditNotes[0], /Stale Skills \(1\/1\): ext-alpha/);
+    assert.match(auditNotes[0], /Stale MCPs \(1\/1\): runtime-hub/);
+    assert.match(auditNotes[0], /git status \(6x\)/);
+
+    const roleNotes = [];
+    await commands.get("piaduct-roles").handler("", { ui: { notify: (msg) => roleNotes.push(msg) } });
+    assert.match(roleNotes[0], /primary: launcher-assigned model/);
+    assert.match(roleNotes[0], /active skills \(1\).*ext-alpha/);
+
+    // Standalone default preserves curated pstack role map
+    const standaloneText = formatRoleMatrix(defaultProfileConfig("personal", "personal"));
+    assert.match(standaloneText, /curated pstack skills/);
+  } finally {
+    if (prevUsageFile === undefined) delete process.env.PIADUCT_USAGE_FILE;
+    else process.env.PIADUCT_USAGE_FILE = prevUsageFile;
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
     if (prevSubagent === undefined) delete process.env.PIADUCT_SUBAGENT;
     else process.env.PIADUCT_SUBAGENT = prevSubagent;
     fs.rmSync(tmpDir, { recursive: true, force: true });

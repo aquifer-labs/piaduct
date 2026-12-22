@@ -85,6 +85,13 @@ export interface SkillsProfileConfig {
   allowlist?: string[];
 }
 
+export interface LauncherManagedConfig {
+  managed?: boolean;
+  roleDescription?: string | string[];
+  ownsSecondOpinion?: boolean;
+  collectCommandSignatures?: boolean;
+}
+
 export interface PiaductProfileConfig {
   profileName: string;
   profileKind: ProfileKind;
@@ -93,6 +100,7 @@ export interface PiaductProfileConfig {
   locale?: string;
   localeDir?: string;
   skills?: SkillsProfileConfig;
+  launcher?: LauncherManagedConfig;
   allowedProviders?: string[];
   blockedProviders?: string[];
   router?: RouterProfileConfig;
@@ -179,6 +187,50 @@ export function defaultProfileConfig(
   };
 }
 
+function parseBoolFlag(raw: string | undefined): boolean | undefined {
+  if (raw === undefined) return undefined;
+  const norm = raw.trim().toLowerCase();
+  if (norm === "1" || norm === "true" || norm === "yes") return true;
+  if (norm === "0" || norm === "false" || norm === "no") return false;
+  return undefined;
+}
+
+function mergeLauncherConfig(
+  parsed: LauncherManagedConfig | undefined,
+  env: Record<string, string | undefined>,
+): LauncherManagedConfig | undefined {
+  const envManaged = parseBoolFlag(env.PIADUCT_LAUNCHER_MANAGED);
+  const envOwnsSecond = parseBoolFlag(env.PIADUCT_LAUNCHER_OWNS_SECOND_OPINION);
+  const envCollectCmds = parseBoolFlag(env.PIADUCT_COLLECT_COMMAND_SIGNATURES);
+  const envRoleDesc = env.PIADUCT_LAUNCHER_ROLE_DESCRIPTION?.trim() || undefined;
+
+  if (!parsed && envManaged === undefined && envOwnsSecond === undefined && envCollectCmds === undefined && !envRoleDesc) {
+    return undefined;
+  }
+
+  const out: LauncherManagedConfig = {};
+  if (typeof parsed?.managed === "boolean") out.managed = parsed.managed;
+  if (envManaged !== undefined) out.managed = envManaged;
+
+  if (typeof parsed?.ownsSecondOpinion === "boolean") out.ownsSecondOpinion = parsed.ownsSecondOpinion;
+  if (envOwnsSecond !== undefined) out.ownsSecondOpinion = envOwnsSecond;
+
+  if (typeof parsed?.collectCommandSignatures === "boolean") {
+    out.collectCommandSignatures = parsed.collectCommandSignatures;
+  }
+  if (envCollectCmds !== undefined) out.collectCommandSignatures = envCollectCmds;
+
+  if (typeof parsed?.roleDescription === "string" && parsed.roleDescription.trim()) {
+    out.roleDescription = parsed.roleDescription.trim();
+  } else if (Array.isArray(parsed?.roleDescription)) {
+    const lines = parsed.roleDescription.map((l) => String(l).trim()).filter(Boolean);
+    if (lines.length > 0) out.roleDescription = lines;
+  }
+  if (envRoleDesc) out.roleDescription = envRoleDesc;
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** Load profile config from `PIADUCT_PROFILE_CONFIG` (if present), merging safe defaults. */
 export function loadProfileConfig(
   env: Record<string, string | undefined> = process.env,
@@ -187,16 +239,18 @@ export function loadProfileConfig(
   const inferredKind: ProfileKind =
     profileName === "personal" || profileName === "home" ? "personal" : "corporate";
   const defaults = defaultProfileConfig(profileName, inferredKind);
+  const envLauncher = mergeLauncherConfig(undefined, env);
+  const defaultsWithEnv = envLauncher ? { ...defaults, launcher: envLauncher } : defaults;
   const warnings: string[] = [];
 
   const configPathRaw = env.PIADUCT_PROFILE_CONFIG?.trim();
   if (!configPathRaw) {
-    return { config: defaults, warnings };
+    return { config: defaultsWithEnv, warnings };
   }
 
   const { value: configPath } = expandEnvAndHome(configPathRaw, env);
   if (!fs.existsSync(configPath)) {
-    return { config: defaults, warnings };
+    return { config: defaultsWithEnv, warnings };
   }
 
   try {
@@ -228,6 +282,10 @@ export function loadProfileConfig(
               : undefined,
           }
         : undefined,
+      launcher: mergeLauncherConfig(
+        parsed.launcher && typeof parsed.launcher === "object" ? parsed.launcher : undefined,
+        env,
+      ),
       allowedProviders: Array.isArray(parsed.allowedProviders)
         ? parsed.allowedProviders
         : base.allowedProviders,
@@ -293,7 +351,7 @@ export function loadProfileConfig(
     warnings.push(
       `Failed to parse Piaduct profile config at ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
     );
-    return { config: defaults, warnings };
+    return { config: defaultsWithEnv, warnings };
   }
 }
 

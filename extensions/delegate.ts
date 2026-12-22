@@ -621,7 +621,16 @@ export function registerPiaductDelegate(
     },
   });
 
-  if (typeof pi.registerCommand === "function") {
+  const launcherOwnsSecondOpinion =
+    config.launcher?.ownsSecondOpinion === true ||
+    (config.launcher?.managed === true &&
+      typeof (pi as { getCommands?: () => unknown }).getCommands === "function" &&
+      Array.isArray((pi as { getCommands: () => unknown }).getCommands()) &&
+      ((pi as { getCommands: () => Array<{ name?: unknown }> }).getCommands()).some(
+        (cmd) => cmd?.name === "second-opinion",
+      ));
+
+  if (typeof pi.registerCommand === "function" && !launcherOwnsSecondOpinion) {
     pi.registerCommand("second-opinion", {
       description: "Run a read-only cross-vendor second opinion: /second-opinion [--model provider/id] <question>",
       handler: async (args, ctx) => {
