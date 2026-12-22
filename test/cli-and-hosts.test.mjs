@@ -87,10 +87,14 @@ test("skills-audit inventories harnesses and syncProfileSkills symlinks allowlis
       profileDir,
       sources: [src],
       allowlist: ["alpha", "missing-one", "Bad Name"],
+      platform: "linux",
     });
     assert.deepEqual(syncRes.linked, ["alpha"]);
+    assert.deepEqual(syncRes.copied, []);
+    assert.deepEqual(syncRes.preserved, []);
     assert.deepEqual(syncRes.missing, ["missing-one"]);
     assert.deepEqual(syncRes.skippedInvalid, ["Bad Name"]);
+    assert.equal(fs.lstatSync(path.join(profileDir, "skills", "alpha")).isSymbolicLink(), true);
 
     fs.mkdirSync(path.join(tmp, ".agents", "skills", "alpha"), { recursive: true });
     fs.mkdirSync(path.join(tmp, ".agents", "skills", "extra"), { recursive: true });
@@ -101,6 +105,53 @@ test("skills-audit inventories harnesses and syncProfileSkills symlinks allowlis
     assert.ok(report.duplicates.some((d) => d.name === "alpha"));
     assert.match(formatSkillsAuditReport(report), /HIGH_BLOAT/);
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("syncProfileSkills uses install-only copy on win32 and preserves local edits on re-sync", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "piaduct-skills-win32-"));
+  const origSymlinkSync = fs.symlinkSync;
+  fs.symlinkSync = () => {
+    const err = new Error("EPERM: operation not permitted, symlink");
+    err.code = "EPERM";
+    throw err;
+  };
+  try {
+    const src = path.join(tmp, "src-skills");
+    const alphaSrc = path.join(src, "alpha");
+    fs.mkdirSync(alphaSrc, { recursive: true });
+    fs.writeFileSync(path.join(alphaSrc, "SKILL.md"), "# alpha v1\n");
+
+    const profileDir = path.join(tmp, ".pi", "profiles", "win-demo");
+    const first = syncProfileSkills({
+      profileDir,
+      sources: [src],
+      allowlist: ["alpha"],
+      platform: "win32",
+    });
+    assert.deepEqual(first.linked, ["alpha"]);
+    assert.deepEqual(first.copied, ["alpha"]);
+    assert.deepEqual(first.preserved, []);
+    const destSkill = path.join(profileDir, "skills", "alpha");
+    assert.equal(fs.lstatSync(destSkill).isSymbolicLink(), false);
+    assert.equal(fs.readFileSync(path.join(destSkill, "SKILL.md"), "utf8"), "# alpha v1\n");
+
+    // Simulate local user edit and upstream source update; second sync must preserve local edit.
+    fs.writeFileSync(path.join(destSkill, "SKILL.md"), "# alpha local edit\n");
+    fs.writeFileSync(path.join(alphaSrc, "SKILL.md"), "# alpha v2\n");
+    const second = syncProfileSkills({
+      profileDir,
+      sources: [src],
+      allowlist: ["alpha"],
+      platform: "win32",
+    });
+    assert.deepEqual(second.linked, []);
+    assert.deepEqual(second.copied, []);
+    assert.deepEqual(second.preserved, ["alpha"]);
+    assert.equal(fs.readFileSync(path.join(destSkill, "SKILL.md"), "utf8"), "# alpha local edit\n");
+  } finally {
+    fs.symlinkSync = origSymlinkSync;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
