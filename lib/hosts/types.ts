@@ -7,6 +7,7 @@ export type HostTurnSource = "human" | "autonomous_wake" | "automation";
 export interface HostUnwrapResult {
   text: string;
   hasWakeMarker?: boolean;
+  hasAutomationMarker?: boolean;
   strippedHeader?: boolean;
 }
 

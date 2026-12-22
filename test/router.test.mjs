@@ -410,6 +410,28 @@ test("classifyTurnSource + automationMode cover Orca, OpenBot, [Routine:*], and 
   );
   assert.equal(classifyTurnSource("[Routine:api] Run morning check"), "automation_api");
   assert.equal(classifyTurnSource("[Routine:codex] Run weekly digest"), "automation_codex");
+  assert.equal(
+    classifyTurnSource("[Orca sent this automation run. No person sent a new message.]\n\nCheck status"),
+    "automation",
+  );
+  assert.equal(
+    classifyTurnSource("[Orca sent this automation run. No person sent a new message.] [Routine:api] Morning check"),
+    "automation_api",
+  );
+  assert.equal(
+    classifyTurnSource("[Orca sent this automation run. No person sent a new message.]\n\n[Routine:api] Morning check"),
+    "automation_api",
+  );
+  assert.equal(
+    classifyTurnSource("[Orca sent this automation run. No person sent a new message.]\n\n[Routine:codex] Night check"),
+    "automation_codex",
+  );
+  assert.equal(
+    unwrapOrcaEnvelope(
+      "[Your SOUL.md was updated; this replaces your earlier standing instructions.]\n\nActual question",
+    ).text,
+    "Actual question",
+  );
   assert.equal(classifyTurnSource("Plain prompt", { PIADUCT_AUTOMATION: "1" }), "automation");
   assert.equal(classifyTurnSource("Plain prompt", { PIADUCT_AUTONOMOUS_WAKE: "1" }), "autonomous_wake");
 });
