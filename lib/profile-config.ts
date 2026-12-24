@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { DomainModuleId } from "./modules/types.ts";
 
-export type ProfileKind = "personal" | "corporate";
+export type ProfileKind = "personal" | "corporate" | "isolated" | "nda";
 export type RouterMode =
   | "google"
   | "api"
@@ -95,6 +95,7 @@ export interface LauncherManagedConfig {
 export interface PiaductProfileConfig {
   profileName: string;
   profileKind: ProfileKind;
+  envBindings?: string[];
   hosts?: string[];
   modules?: DomainModuleId[];
   locale?: string;
@@ -146,10 +147,10 @@ export function defaultProfileConfig(
     profileName,
     profileKind,
     allowedProviders: [],
-    blockedProviders: profileKind === "corporate" ? ["google-ai-ultra"] : [],
+    blockedProviders: profileKind !== "personal" ? ["google-ai-ultra"] : [],
     router: {
-      defaultMode: profileKind === "corporate" ? "codex" : "google",
-      primaryProvider: profileKind === "corporate" ? "openai-codex" : "google-ai-ultra",
+      defaultMode: profileKind !== "personal" ? "codex" : "google",
+      primaryProvider: profileKind !== "personal" ? "openai-codex" : "google-ai-ultra",
       primaryOrchestratorModel: "gemini-4-neon",
       primaryDailyModel: "gemini-4-helium",
       primaryFastModel: "gemini-3.5-flash-lite",
@@ -231,6 +232,36 @@ function mergeLauncherConfig(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+// Keep credentials and integration-specific overrides out of the platform baseline.
+const PLATFORM_ENV = new Set((
+  "PATH HOME USER LOGNAME SHELL SHLVL _ PWD OLDPWD TERM COLORTERM LANG LANGUAGE LC_ALL LC_CTYPE LC_MESSAGES " +
+  "TMPDIR TMP TEMP SYSTEMROOT WINDIR COMSPEC PATHEXT USERPROFILE HOMEDRIVE HOMEPATH __CF_USER_TEXT_ENCODING " +
+  "PIADUCT_PROFILE PIADUCT_PROFILE_CONFIG PIADUCT_PROFILES_ROOT PIADUCT_CONFIG_ROOT " +
+  "PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR PI_BIN NODE_BIN PIADUCT_SUBAGENT " +
+  "PIADUCT_AUTOMATION PIADUCT_AUTONOMOUS_WAKE"
+).split(" "));
+
+export function validateProfileEnvBindings(
+  profile: Pick<PiaductProfileConfig, "profileName" | "profileKind" | "envBindings">,
+  env: Record<string, string | undefined>,
+): void {
+  if (profile.envBindings === undefined && profile.profileKind !== "isolated" && profile.profileKind !== "nda") return;
+
+  const bindings = profile.envBindings === undefined ? [] : profile.envBindings;
+  if (!Array.isArray(bindings) || !bindings.every((key) => typeof key === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key))) {
+    throw new Error("Piaduct envBindings must be an array of environment variable names.");
+  }
+  if (env.PIADUCT_PROFILE && env.PIADUCT_PROFILE !== profile.profileName) {
+    throw new Error("Piaduct environment bindings do not match the selected profile.");
+  }
+  const normalize = (key: string) => process.platform === "win32" ? key.toUpperCase() : key;
+  const allowed = new Set([...PLATFORM_ENV, ...bindings.map(normalize)]);
+  const foreign = Object.keys(env).filter((key) => env[key] !== undefined && !allowed.has(normalize(key))).sort();
+  if (foreign.length) {
+    throw new Error(`Piaduct profile rejects foreign inherited environment variables: ${foreign.join(", ")}`);
+  }
+}
+
 /** Load profile config from `PIADUCT_PROFILE_CONFIG` (if present), merging safe defaults. */
 export function loadProfileConfig(
   env: Record<string, string | undefined> = process.env,
@@ -249,110 +280,118 @@ export function loadProfileConfig(
   }
 
   const { value: configPath } = expandEnvAndHome(configPathRaw, env);
-  if (!fs.existsSync(configPath)) {
-    return { config: defaultsWithEnv, warnings };
-  }
-
+  let parsed: Partial<PiaductProfileConfig>;
   try {
-    const parsed = JSON.parse(fs.readFileSync(configPath, "utf8")) as Partial<PiaductProfileConfig>;
-    const profileKind: ProfileKind =
-      parsed.profileKind === "corporate" || parsed.profileKind === "personal"
-        ? parsed.profileKind
-        : defaults.profileKind;
-
-    const base = defaultProfileConfig(parsed.profileName || profileName, profileKind);
-    const merged: PiaductProfileConfig = {
-      ...base,
-      ...parsed,
-      profileName: parsed.profileName || base.profileName,
-      profileKind,
-      hosts: Array.isArray(parsed.hosts)
-        ? parsed.hosts.map((h) => String(h).trim().toLowerCase()).filter(Boolean)
-        : undefined,
-      modules: Array.isArray(parsed.modules)
-        ? (parsed.modules.map((m) => String(m).trim().toLowerCase()).filter(Boolean) as DomainModuleId[])
-        : undefined,
-      skills: parsed.skills
-        ? {
-            sources: Array.isArray(parsed.skills.sources)
-              ? parsed.skills.sources.map((s) => expandEnvAndHome(String(s), env).value).filter(Boolean)
-              : undefined,
-            allowlist: Array.isArray(parsed.skills.allowlist)
-              ? parsed.skills.allowlist.map((a) => String(a).trim()).filter(Boolean)
-              : undefined,
-          }
-        : undefined,
-      launcher: mergeLauncherConfig(
-        parsed.launcher && typeof parsed.launcher === "object" ? parsed.launcher : undefined,
-        env,
-      ),
-      allowedProviders: Array.isArray(parsed.allowedProviders)
-        ? parsed.allowedProviders
-        : base.allowedProviders,
-      blockedProviders: Array.isArray(parsed.blockedProviders)
-        ? parsed.blockedProviders
-        : base.blockedProviders,
-      protectedPaths: Array.isArray(parsed.protectedPaths)
-        ? parsed.protectedPaths.map((p) => expandEnvAndHome(p, env).value).filter(Boolean)
-        : base.protectedPaths,
-      denyOverlayFiles: Array.isArray(parsed.denyOverlayFiles)
-        ? parsed.denyOverlayFiles
-        : base.denyOverlayFiles,
-      nativeGuard: parsed.nativeGuard
-        ? {
-            ...parsed.nativeGuard,
-            rulesFiles: Array.isArray(parsed.nativeGuard.rulesFiles)
-              ? parsed.nativeGuard.rulesFiles.map((p) => expandEnvAndHome(String(p), env).value).filter(Boolean)
-              : undefined,
-            extraScratchpadDirs: Array.isArray(parsed.nativeGuard.extraScratchpadDirs)
-              ? parsed.nativeGuard.extraScratchpadDirs
-                  .map((p) => expandEnvAndHome(String(p), env).value)
-                  .filter(Boolean)
-              : undefined,
-            readonlyUsers: Array.isArray(parsed.nativeGuard.readonlyUsers)
-              ? parsed.nativeGuard.readonlyUsers.map((u) => String(u).trim()).filter(Boolean)
-              : parsed.nativeGuard.readonlyUsers && typeof parsed.nativeGuard.readonlyUsers === "object"
-                ? Object.fromEntries(
-                    Object.entries(parsed.nativeGuard.readonlyUsers).map(([cmd, users]) => [
-                      cmd.trim(),
-                      Array.isArray(users) ? users.map((u) => String(u).trim()).filter(Boolean) : [],
-                    ]),
-                  )
-                : undefined,
-          }
-        : base.nativeGuard,
-      locale: typeof parsed.locale === "string" ? parsed.locale : base.locale,
-      localeDir:
-        typeof parsed.localeDir === "string"
-          ? expandEnvAndHome(parsed.localeDir, env).value
-          : base.localeDir,
-      preToolHooks: Array.isArray(parsed.preToolHooks)
-        ? parsed.preToolHooks
-            .filter((h): h is ExternalPreToolHookConfig => Boolean(h && typeof h.command === "string"))
-            .map((h) => ({
-              ...h,
-              command: expandEnvAndHome(h.command, env).value,
-              args: Array.isArray(h.args)
-                ? h.args.map((a) => expandEnvAndHome(String(a), env).value)
-                : undefined,
-            }))
-        : base.preToolHooks,
-      router: {
-        ...base.router,
-        ...(parsed.router || {}),
-      },
-      artesian: {
-        ...base.artesian,
-        ...(parsed.artesian || {}),
-      },
-    };
-    return { config: merged, warnings };
+    parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Expected a JSON object");
+    }
   } catch (err) {
     warnings.push(
       `Failed to parse Piaduct profile config at ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
     );
     return { config: defaultsWithEnv, warnings };
   }
+
+  const profileKind = parsed.profileKind ?? defaults.profileKind;
+  if (!["corporate", "personal", "isolated", "nda"].includes(profileKind)) {
+    throw new Error("Piaduct profileKind must be personal, corporate, isolated, or nda.");
+  }
+  validateProfileEnvBindings({ ...parsed, profileKind, profileName: parsed.profileName ?? profileName }, env);
+  for (const key of ["allowedProviders", "blockedProviders"] as const) {
+    const list = parsed[key];
+    if (list !== undefined && (!Array.isArray(list) || !list.every((value) => typeof value === "string" && value.trim()))) {
+      throw new Error(`Piaduct ${key} must be an array of provider names.`);
+    }
+  }
+
+  const base = defaultProfileConfig(parsed.profileName || profileName, profileKind);
+  const merged: PiaductProfileConfig = {
+    ...base,
+    ...parsed,
+    profileName: parsed.profileName || base.profileName,
+    profileKind,
+    hosts: Array.isArray(parsed.hosts)
+      ? parsed.hosts.map((h) => String(h).trim().toLowerCase()).filter(Boolean)
+      : undefined,
+    modules: Array.isArray(parsed.modules)
+      ? (parsed.modules.map((m) => String(m).trim().toLowerCase()).filter(Boolean) as DomainModuleId[])
+      : undefined,
+    skills: parsed.skills
+      ? {
+          sources: Array.isArray(parsed.skills.sources)
+            ? parsed.skills.sources.map((s) => expandEnvAndHome(String(s), env).value).filter(Boolean)
+            : undefined,
+          allowlist: Array.isArray(parsed.skills.allowlist)
+            ? parsed.skills.allowlist.map((a) => String(a).trim()).filter(Boolean)
+            : undefined,
+        }
+      : undefined,
+    launcher: mergeLauncherConfig(
+      parsed.launcher && typeof parsed.launcher === "object" ? parsed.launcher : undefined,
+      env,
+    ),
+    allowedProviders: Array.isArray(parsed.allowedProviders)
+      ? parsed.allowedProviders
+      : base.allowedProviders,
+    blockedProviders: Array.isArray(parsed.blockedProviders)
+      ? parsed.blockedProviders
+      : base.blockedProviders,
+    protectedPaths: Array.isArray(parsed.protectedPaths)
+      ? parsed.protectedPaths.map((p) => expandEnvAndHome(p, env).value).filter(Boolean)
+      : base.protectedPaths,
+    denyOverlayFiles: Array.isArray(parsed.denyOverlayFiles)
+      ? parsed.denyOverlayFiles
+      : base.denyOverlayFiles,
+    nativeGuard: parsed.nativeGuard
+      ? {
+          ...parsed.nativeGuard,
+          rulesFiles: Array.isArray(parsed.nativeGuard.rulesFiles)
+            ? parsed.nativeGuard.rulesFiles.map((p) => expandEnvAndHome(String(p), env).value).filter(Boolean)
+            : undefined,
+          extraScratchpadDirs: Array.isArray(parsed.nativeGuard.extraScratchpadDirs)
+            ? parsed.nativeGuard.extraScratchpadDirs
+                .map((p) => expandEnvAndHome(String(p), env).value)
+                .filter(Boolean)
+            : undefined,
+          readonlyUsers: Array.isArray(parsed.nativeGuard.readonlyUsers)
+            ? parsed.nativeGuard.readonlyUsers.map((u) => String(u).trim()).filter(Boolean)
+            : parsed.nativeGuard.readonlyUsers && typeof parsed.nativeGuard.readonlyUsers === "object"
+              ? Object.fromEntries(
+                  Object.entries(parsed.nativeGuard.readonlyUsers).map(([cmd, users]) => [
+                    cmd.trim(),
+                    Array.isArray(users) ? users.map((u) => String(u).trim()).filter(Boolean) : [],
+                  ]),
+                )
+              : undefined,
+        }
+      : base.nativeGuard,
+    locale: typeof parsed.locale === "string" ? parsed.locale : base.locale,
+    localeDir:
+      typeof parsed.localeDir === "string"
+        ? expandEnvAndHome(parsed.localeDir, env).value
+        : base.localeDir,
+    preToolHooks: Array.isArray(parsed.preToolHooks)
+      ? parsed.preToolHooks
+          .filter((h): h is ExternalPreToolHookConfig => Boolean(h && typeof h.command === "string"))
+          .map((h) => ({
+            ...h,
+            command: expandEnvAndHome(h.command, env).value,
+            args: Array.isArray(h.args)
+              ? h.args.map((a) => expandEnvAndHome(String(a), env).value)
+              : undefined,
+          }))
+      : base.preToolHooks,
+    router: {
+      ...base.router,
+      ...(parsed.router || {}),
+    },
+    artesian: {
+      ...base.artesian,
+      ...(parsed.artesian || {}),
+    },
+  };
+  return { config: merged, warnings };
 }
 
 export function isProviderAllowed(

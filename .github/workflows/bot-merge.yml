@@ -76,7 +76,8 @@ jobs:
                   steps.gate.outputs.pr_state == 'OPEN' &&
                   steps.gate.outputs.pr_draft == 'false' &&
                   steps.gate.outputs.pr_base == 'main' &&
-                  steps.gate.outputs.pr_author == 'principalwater' &&
+                  steps.gate.outputs.pr_author == vars.PIADUCT_MAINTAINER_LOGIN &&
+                  vars.PIADUCT_MAINTAINER_LOGIN != '' &&
                   steps.gate.outputs.has_bot_merge_label == 'true' &&
                   steps.gate.outputs.is_behind != 'true'
               env:
@@ -117,7 +118,8 @@ jobs:
                   steps.gate.outputs.pr_state == 'OPEN' &&
                   steps.gate.outputs.pr_draft == 'false' &&
                   steps.gate.outputs.pr_base == 'main' &&
-                  steps.gate.outputs.pr_author == 'principalwater' &&
+                  steps.gate.outputs.pr_author == vars.PIADUCT_MAINTAINER_LOGIN &&
+                  vars.PIADUCT_MAINTAINER_LOGIN != '' &&
                   steps.gate.outputs.has_bot_merge_label == 'true' &&
                   steps.gate.outputs.is_behind == 'true'
               env:
@@ -152,7 +154,8 @@ jobs:
                   steps.gate.outputs.pr_state == 'OPEN' &&
                   steps.gate.outputs.pr_draft == 'false' &&
                   steps.gate.outputs.pr_base == 'main' &&
-                  steps.gate.outputs.pr_author == 'principalwater' &&
+                  steps.gate.outputs.pr_author == vars.PIADUCT_MAINTAINER_LOGIN &&
+                  vars.PIADUCT_MAINTAINER_LOGIN != '' &&
                   steps.gate.outputs.has_bot_merge_label == 'true' &&
                   steps.gate.outputs.is_behind != 'true'
               env:

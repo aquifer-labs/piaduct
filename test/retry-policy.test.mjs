@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import test from "node:test";
 import {
+  annotateQuotaFailoverError,
   annotateRetryableStreamError,
   classifyAssistantError,
+  classifyQuotaFailure,
   isProviderStreamFailure,
   isTransientTransportError,
 } from "../lib/retry-policy.ts";
@@ -205,4 +209,41 @@ test("selectRoute & registerPiaductRouter enforce unified same-model vs cross-pr
     message: { role: "assistant", stopReason: "error", errorMessage: "Google stream error" },
   });
   assert.ok(afterSuccess?.message?.errorMessage, "resets after successful turn");
+});
+
+test("compaction livelock ends a retry even when the error has stream and quota signals", async () => {
+  const errorMessage = "compaction_livelock: Google stream error, ECONNRESET, 429 quota exceeded";
+  const config = defaultProfileConfig();
+  const model = { provider: "openai-codex", id: "gpt-6.2-sol" };
+  assert.throws(() => selectRoute({
+    mode: "codex", reason: "retry", failed: { model, message: { errorMessage } },
+    registry: makeRegistry([model], new Set([model.provider])), config,
+  }), /compaction_livelock/);
+  const message = { role: "assistant", stopReason: "error", errorMessage };
+  assert.equal(annotateRetryableStreamError(message), undefined);
+  assert.equal(annotateQuotaFailoverError(message), undefined);
+  assert.equal(classifyQuotaFailure(errorMessage), null);
+
+  let messageEnd;
+  registerPiaductRouter({
+    on(name, handler) { if (name === "message_end") messageEnd = handler; },
+    registerVirtualModel() {},
+    registerCommand() {},
+  }, config);
+  assert.equal((await messageEnd({ message })).message.errorMessage, "compaction_livelock");
+});
+
+test("the mixed-error precedence check rejects a classifier with stream retry first", async () => {
+  const mixed = "Google stream error: ECONNRESET while handling compaction_livelock";
+  const assertTerminal = (classify) => assert.equal(classify(mixed), "compaction_livelock");
+  assertTerminal(classifyAssistantError);
+
+  const source = fs.readFileSync(new URL("../lib/retry-policy.ts", import.meta.url), "utf8");
+  const terminal = '  if (COMPACTION_LIVELOCK_RE.test(msg)) return "compaction_livelock";';
+  const transport = '  if (TRANSIENT_TRANSPORT_ERROR_RE.test(msg)) return "transient_transport";';
+  assert.ok(source.includes(terminal) && source.includes(transport));
+  const mutant = source.replace(terminal, "").replace(transport, `${transport}\n${terminal}`);
+  const altered = await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(mutant)).toString("base64")}`);
+  assert.equal(altered.classifyAssistantError(mixed), "transient_transport");
+  assert.throws(() => assertTerminal(altered.classifyAssistantError), { code: "ERR_ASSERTION" });
 });

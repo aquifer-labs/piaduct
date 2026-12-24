@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 export type AssistantErrorClass =
+  | "compaction_livelock"
   | "non_retryable"
   | "transient_transport"
   | "provider_stream_failure"
@@ -11,6 +12,8 @@ export interface StreamFailureRule {
   suffix: string;
   kind: "provider_stream_failure" | "transient_transport";
 }
+
+const COMPACTION_LIVELOCK_RE = /\bcompaction_livelock\b/i;
 
 const PROVIDER_QUOTA_EXHAUSTED_RE =
   /reached\s+(?:your\s+)?(?:monthly|daily|today's)\s+.*?(?:allowance|limit)|monthly\s+google\s+ai\s+ultra\s+allowance\s+reached|insufficient_quota|quota\s+exceeded|out\s+of\s+budget|subscription_sharing_usage_limit_exceeded|subscription_sharing_workplace_individual_usage_limit_exceeded|GoUsageLimitError|FreeUsageLimitError/i;
@@ -65,6 +68,7 @@ const PROVIDER_STREAM_FAILURE_RULES: readonly StreamFailureRule[] = [
 export function classifyAssistantError(errorMessage?: string): AssistantErrorClass {
   const msg = (errorMessage || "").trim();
   if (!msg) return "other";
+  if (COMPACTION_LIVELOCK_RE.test(msg)) return "compaction_livelock";
   if (NON_RETRYABLE_ERROR_RE.test(msg)) return "non_retryable";
   if (TRANSIENT_TRANSPORT_ERROR_RE.test(msg)) return "transient_transport";
   for (const rule of PROVIDER_STREAM_FAILURE_RULES) {
@@ -88,7 +92,7 @@ export function isProviderStreamFailure(errorMessage?: string): boolean {
 /** Backward-compatible check for mid-turn Google Interactions stream failures. */
 export function isGoogleInteractionsStreamFailure(errorMessage?: string): boolean {
   const msg = (errorMessage || "").trim();
-  if (!msg || NON_RETRYABLE_ERROR_RE.test(msg)) return false;
+  if (!msg || COMPACTION_LIVELOCK_RE.test(msg) || NON_RETRYABLE_ERROR_RE.test(msg)) return false;
   return GOOGLE_INTERACTIONS_RE.test(msg);
 }
 
@@ -102,7 +106,7 @@ export function annotateRetryableStreamError<
     return undefined;
   }
   const msg = typeof message.errorMessage === "string" ? message.errorMessage.trim() : "";
-  if (!msg || NON_RETRYABLE_ERROR_RE.test(msg)) return undefined;
+  if (!msg || COMPACTION_LIVELOCK_RE.test(msg) || NON_RETRYABLE_ERROR_RE.test(msg)) return undefined;
   if (ALREADY_ANNOTATED_RETRYABLE_RE.test(msg)) return undefined;
 
   for (const rule of PROVIDER_STREAM_FAILURE_RULES) {
@@ -128,7 +132,7 @@ export function annotateGoogleInteractionsRetryableError<
 /** Classify quota exhaustion vs transient rate limit for provider cooldown and cross-provider failover. */
 export function classifyQuotaFailure(errorMessage?: string): "quota" | "rate_limit" | null {
   const msg = (errorMessage || "").trim();
-  if (!msg) return null;
+  if (!msg || COMPACTION_LIVELOCK_RE.test(msg)) return null;
   if (PROVIDER_QUOTA_EXHAUSTED_RE.test(msg)) return "quota";
   if (HARD_CLIENT_ERROR_RE.test(msg)) return null;
   if (PROVIDER_RATE_LIMIT_RE.test(msg)) return "rate_limit";

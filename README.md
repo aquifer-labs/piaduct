@@ -100,6 +100,28 @@ pi --version
 6. **Skills Audit & Sync (`piaduct skills audit|sync`)**: inspect cross-harness skill bloat (`>25` skills triggers a HarnessTax warning) and sync allowlisted curated skill symlinks into Pi profiles without polluting other harnesses.
 7. **Token & Spill Hygiene (`extensions/budget-meter.ts`, `extensions/usage-tracker.ts`)**: status meter, `0600` output spilling with automatic pruning, and per-model/MCP/skill usage stats.
 
+### Automation profiles
+
+Use `piaduct/auto` with `router.automationMode: "api"` for API-only routines,
+webhooks, and manual routine tests. With no `allowedProviders` entries, the
+router uses `router.apiProvider` (default `google`). List additional API
+providers in `allowedProviders` and use `blockedProviders` to veto a provider.
+Retries, continuations, and delegates enforce the same policy. API-only
+automation requires configured API credentials. A `[Routine:codex]` tag
+cannot change that policy. Set `PIADUCT_AUTOMATION=1` when a launcher supplies
+plain prompts without a routine or webhook envelope.
+
+Profiles with `profileKind: "isolated"` or `"nda"` reject inherited environment
+variables outside the platform baseline and their `envBindings` list.
+Other profile kinds can opt in by declaring `envBindings`. List the variable
+names the profile owns, such as `["GEMINI_API_KEY"]`, and supply their values
+through the launcher environment.
+
+The tool meter shares `toolResultMaxChars` across text and structured output
+for each tool batch. It moves the largest blocks in each result to private
+profile and session directories. Unchanged local reads can reuse an existing
+spill reference. A potentially mutating tool clears those references.
+
 ## Attribution & License
 
 - **Piaduct** is licensed under the **Apache License 2.0** ([LICENSE](LICENSE), [NOTICE](NOTICE)).
@@ -107,6 +129,7 @@ pi --version
 
 ## Documentation & Community
 
+- [docs/retry-policy.md](docs/retry-policy.md) — retry and failover precedence
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module boundaries, host adapters, and design invariants
 - [docs/ORCA-INTEGRATION.md](docs/ORCA-INTEGRATION.md) — native integration guide for Orca bots, approvals, Artesian compaction, and worker lifecycle
 - [CONTRIBUTING.md](CONTRIBUTING.md) — PR workflow, `npm run ci`, and DCO sign-off (`git commit -s`)

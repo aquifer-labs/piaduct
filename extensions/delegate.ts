@@ -4,11 +4,15 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { resolveHostAdapters } from "../lib/hosts/index.ts";
 import { createTranslator, resolveLocale } from "../lib/i18n.ts";
-import { isProviderAllowed, type PiaductProfileConfig } from "../lib/profile-config.ts";
-import type { MinimalModelRegistry, PiaductTurnContext, TurnSource } from "./router.ts";
+import type { PiaductProfileConfig } from "../lib/profile-config.ts";
+import {
+  isApiOnlyTurn, isTurnProviderAllowed, modelHasAuth,
+  type MinimalModelRegistry, type PiaductTurnContext, type TurnSource,
+} from "./router.ts";
 import type { ModelUsageInput } from "./usage-tracker.ts";
 
 export type WorkerRole = "codex" | "google" | "structured" | "fast" | "scout" | "review" | "local";
@@ -30,6 +34,7 @@ export interface SubagentParsedResult {
 }
 
 const MAX_RESULT_CHARS = 30_000;
+const MAX_JSONL_LINE_CHARS = 2 * 1024 * 1024;
 
 export interface ExplicitModelOverride {
   provider?: string;
@@ -45,10 +50,11 @@ export function resolveWorkerTarget(
   turnSource: TurnSource = "human",
   parentProvider?: string,
   explicit?: ExplicitModelOverride,
+  registry = explicit?.registry,
+  apiOnly = isApiOnlyTurn(config, turnSource),
 ): ResolvedWorkerTarget {
   const r = config.router || {};
   const rawPrimary = r.primaryProvider || "google-ai-ultra";
-  const consumerOAuth = new Set(r.consumerOAuthProviders ?? ["google-ai-ultra", "antigravity"]);
   const apiProvider = r.apiProvider || "google";
   const judgeModel = r.judgeModel || "gpt-6.3-astra";
   const locale = resolveLocale(config.locale);
@@ -60,64 +66,57 @@ export function resolveWorkerTarget(
     explicit?.provider?.trim() || (slashIdx !== -1 ? rawExpModel!.slice(0, slashIdx) : undefined);
   const expModelId = slashIdx !== -1 ? rawExpModel!.slice(slashIdx + 1) : rawExpModel;
 
-  if (expProvider || expModelId) {
-    const prov = expProvider || (rawPrimary.startsWith("google") ? rawPrimary : apiProvider);
-    const mod = expModelId || (prov.startsWith("google") ? r.primaryOrchestratorModel || "gemini-4-neon" : r.workerModel || "gpt-6.2-sol");
-    const targetName = `${prov}/${mod}`;
-    const availableStr =
-      explicit?.registry?.getAvailable?.()
-        ?.map((m) => `${m.provider}/${m.id}`)
-        .slice(0, 12)
-        .join(", ") || "none";
-
-    if (mod === judgeModel) {
+  const validate = (target: ResolvedWorkerTarget) => {
+    const { provider, modelId } = target;
+    if (modelId === judgeModel) {
       throw new Error(
         `Piaduct delegate refuses to auto-dispatch manual-only judge model "${judgeModel}". Use /router judge manually.`,
       );
     }
-    if (turnSource !== "human" && consumerOAuth.has(prov)) {
-      throw new Error(
-        `Piaduct delegate ToS guard: consumer provider "${prov}" cannot run on turnSource=${turnSource}.`,
-      );
-    }
-    const gate = isProviderAllowed(prov, config);
-    if (!gate.allowed) {
-      throw new Error(gate.reason || `Provider "${prov}" is blocked in this profile.`);
-    }
-    if (explicit?.registry) {
-      const found = explicit.registry.find(prov, mod);
-      const hasAuth =
-        found &&
-        (typeof explicit.registry.hasConfiguredAuth === "function"
-          ? explicit.registry.hasConfiguredAuth(found)
-          : true);
-      if (!found || !hasAuth) {
-        throw new Error(t("delegate.unavailable_model", { model: targetName, available: availableStr }));
+    const gate = isTurnProviderAllowed(provider, config, turnSource, apiOnly);
+    if (!gate.allowed) throw new Error(gate.reason);
+    if (registry && (expProvider || expModelId || turnSource !== "human")) {
+      const found = registry.find(provider, modelId);
+      if (!found || !modelHasAuth(registry, found, turnSource, apiOnly)) {
+        const available = registry.getAvailable?.()
+          .filter((model) => isTurnProviderAllowed(model.provider, config, turnSource, apiOnly).allowed)
+          .map((model) => `${model.provider}/${model.id}`).slice(0, 12).join(", ") || "none";
+        throw new Error(t("delegate.unavailable_model", { model: `${provider}/${modelId}`, available }));
       }
     }
-    return {
-      role,
-      provider: prov,
-      modelId: mod,
-      thinkingLevel: thinkingOverride || "high",
-      readOnly: role === "scout" || role === "review",
-    };
-  }
-  const apiAllowed =
-    turnSource === "automation_api" &&
-    !consumerOAuth.has(apiProvider) &&
-    isProviderAllowed(apiProvider, config).allowed;
-  const googleAllowed =
-    turnSource === "human" &&
-    rawPrimary.startsWith("google") &&
-    isProviderAllowed(rawPrimary, config).allowed;
-  const effectiveGoogleProvider = apiAllowed ? apiProvider : rawPrimary;
-  const gNeon = r.primaryOrchestratorModel || r.primaryHeavyModel || "gemini-4-neon";
-  const gHelium = apiAllowed ? r.apiDailyModel || r.primaryDailyModel || "gemini-4-helium" : r.primaryDailyModel || "gemini-4-helium";
-  const gFast = apiAllowed ? r.apiFastModel || r.primaryFastModel || "gemini-3.5-flash-lite" : r.primaryFastModel || "gemini-3.5-flash-lite";
-  const allowGoogleWorker = apiAllowed || googleAllowed;
+    return target;
+  };
 
+  const gNeon = r.primaryOrchestratorModel || r.primaryHeavyModel || "gemini-4-neon";
+  const gHelium = r.primaryDailyModel || "gemini-4-helium";
+  const gFast = r.primaryFastModel || "gemini-3.5-flash-lite";
   const workerProvider = r.workerProvider || "openai-codex";
+  const readOnly = role === "scout" || role === "review";
+  const fast = role === "scout" || role === "fast";
+  const apiModel = fast ? r.apiFastModel || gFast :
+    role === "google" ? r.apiDailyModel || gHelium : r.apiHeavyModel || gNeon;
+
+  if (expProvider || expModelId) {
+    const provider = expProvider || (apiOnly || !rawPrimary.startsWith("google") ? apiProvider : rawPrimary);
+    return validate({
+      role,
+      provider,
+      modelId: expModelId || (provider === apiProvider ? apiModel :
+        provider.startsWith("google") ? gNeon : r.workerModel || "gpt-6.2-sol"),
+      thinkingLevel: thinkingOverride || "high",
+      readOnly,
+    });
+  }
+  if (apiOnly && role !== "local") {
+    return validate({
+      role, provider: apiProvider, modelId: apiModel,
+      thinkingLevel: thinkingOverride || (fast ? "low" : "high"), readOnly,
+    });
+  }
+  const googleAllowed = rawPrimary.startsWith("google") &&
+    isTurnProviderAllowed(rawPrimary, config, turnSource, apiOnly).allowed &&
+    turnSource === "human";
+
   const wSol = r.workerModel || "gpt-6.2-sol";
   const wTerra = r.workerStructuredModel || "gpt-6.1-terra";
   const wLuna = r.workerFastModel || "gpt-6-luna";
@@ -137,10 +136,10 @@ export function resolveWorkerTarget(
       };
       break;
     case "google":
-      target = allowGoogleWorker
+      target = googleAllowed
         ? {
             role,
-            provider: effectiveGoogleProvider,
+            provider: rawPrimary,
             modelId: gHelium,
             thinkingLevel: thinkingOverride || "high",
             readOnly: false,
@@ -164,10 +163,10 @@ export function resolveWorkerTarget(
       break;
     case "fast":
     case "scout":
-      target = allowGoogleWorker
+      target = googleAllowed
         ? {
             role,
-            provider: effectiveGoogleProvider,
+            provider: rawPrimary,
             modelId: gFast,
             thinkingLevel: thinkingOverride || "low",
             readOnly: role === "scout",
@@ -192,7 +191,7 @@ export function resolveWorkerTarget(
             thinkingLevel: thinkingOverride || "high",
             readOnly: true,
           };
-        } else if (!consumerOAuth.has(apiProvider) && isProviderAllowed(apiProvider, config).allowed) {
+        } else if (isTurnProviderAllowed(apiProvider, config, turnSource, apiOnly).allowed) {
           target = {
             role,
             provider: apiProvider,
@@ -230,18 +229,7 @@ export function resolveWorkerTarget(
       break;
   }
 
-  if (target.modelId === judgeModel) {
-    throw new Error(
-      `Piaduct delegate refuses to auto-dispatch manual-only judge model "${judgeModel}". Use /router judge manually.`,
-    );
-  }
-
-  const gate = isProviderAllowed(target.provider, config);
-  if (!gate.allowed) {
-    throw new Error(gate.reason || `Provider "${target.provider}" is blocked in this profile.`);
-  }
-
-  return target;
+  return validate(target);
 }
 
 /** Build deterministic CLI args for an isolated headless Pi worker. */
@@ -277,59 +265,80 @@ export function buildSubagentArgs(params: {
   return args;
 }
 
-/** Extract final assistant text and usage metrics from `pi --mode json` JSONL stdout. */
-export function parseSubagentJsonl(stdout: string): SubagentParsedResult {
+/** Consume worker output one JSONL record at a time, retaining only the latest assistant result. */
+export function createSubagentJsonlDecoder() {
+  const decoder = new StringDecoder("utf8");
+  const usage = { input: 0, output: 0, cacheRead: 0, cost: 0 };
   let turns = 0;
   let lastText = "";
-  let lastError: string | undefined;
-  let input = 0;
-  let output = 0;
-  let cacheRead = 0;
-  let cost = 0;
+  let error: string | undefined;
   let parsedAny = false;
+  let fallback = "";
+  let pending: string | undefined = "";
 
-  for (const line of stdout.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) continue;
+  const parseLine = (line: string) => {
+    if (!line.trimStart().startsWith("{")) return;
     let ev: any;
     try {
-      ev = JSON.parse(trimmed);
+      ev = JSON.parse(line);
       parsedAny = true;
+      fallback = "";
     } catch {
-      continue;
+      return;
     }
-    const msg = ev?.type === "message_end" ? ev.message : ev?.role === "assistant" ? ev : null;
-    if (msg?.role !== "assistant") continue;
+    const msg = ev?.type === "message_end" ? ev.message : ev;
+    if (msg?.role !== "assistant") return;
     turns += 1;
-    if (msg.stopReason === "error" && msg.errorMessage) {
-      lastError = String(msg.errorMessage);
-    }
+    if (msg.stopReason === "error" && msg.errorMessage) error = capOutput(String(msg.errorMessage));
     if (msg.usage) {
-      input += Number(msg.usage.input || 0);
-      output += Number(msg.usage.output || 0);
-      cacheRead += Number(msg.usage.cacheRead || 0);
-      cost += Number(msg.usage.cost?.total ?? msg.usage.cost ?? 0);
+      usage.input += Number(msg.usage.input || 0);
+      usage.output += Number(msg.usage.output || 0);
+      usage.cacheRead += Number(msg.usage.cacheRead || 0);
+      usage.cost += Number(msg.usage.cost?.total ?? msg.usage.cost ?? 0);
     }
-    if (Array.isArray(msg.content)) {
-      const text = msg.content
-        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-        .map((b: any) => b.text)
-        .join("\n")
-        .trim();
-      if (text) lastText = text;
-    }
-  }
+    if (!Array.isArray(msg.content)) return;
+    const text = msg.content
+      .filter((block: any) => block?.type === "text" && typeof block.text === "string")
+      .map((block: any) => block.text).join("\n").trim();
+    if (text) lastText = capOutput(text);
+  };
 
-  if (!parsedAny) {
-    return { text: stdout.trim(), turns: 0 };
-  }
+  const feed = (text: string) => {
+    if (!parsedAny && fallback.length < MAX_RESULT_CHARS) {
+      fallback += text.slice(0, MAX_RESULT_CHARS - fallback.length);
+    }
+    let start = 0;
+    while (start < text.length) {
+      const newline = text.indexOf("\n", start);
+      const end = newline < 0 ? text.length : newline;
+      if (pending !== undefined) {
+        pending = pending.length + end - start <= MAX_JSONL_LINE_CHARS
+          ? pending + text.slice(start, end)
+          : undefined;
+      }
+      if (newline < 0) break;
+      if (pending) parseLine(pending);
+      pending = "";
+      start = newline + 1;
+    }
+  };
 
   return {
-    text: lastText,
-    turns,
-    error: lastError,
-    usage: turns > 0 ? { input, output, cacheRead, cost } : undefined,
+    write(chunk: Buffer) { feed(decoder.write(chunk)); },
+    end(): SubagentParsedResult {
+      feed(decoder.end());
+      if (pending) parseLine(pending);
+      pending = "";
+      if (!parsedAny) return { text: fallback.trim(), turns: 0 };
+      return { text: lastText, turns, error, usage: turns ? usage : undefined };
+    },
   };
+}
+
+export function parseSubagentJsonl(stdout: string): SubagentParsedResult {
+  const decoder = createSubagentJsonlDecoder();
+  decoder.write(Buffer.from(stdout));
+  return decoder.end();
 }
 
 function resolvePiBinary(): string {
@@ -416,6 +425,9 @@ export function registerPiaductDelegate(
     const turnSource = turnCtx?.turnSource ?? "human";
     let target: ResolvedWorkerTarget;
     try {
+      if (turnSource !== "human" && !params.registry) {
+        throw new Error("Cannot verify credentials for an automated delegate.");
+      }
       target = resolveWorkerTarget(
         params.role,
         config,
@@ -425,6 +437,8 @@ export function registerPiaductDelegate(
         params.provider || params.model
           ? { provider: params.provider, model: params.model, registry: params.registry }
           : undefined,
+        params.registry,
+        turnCtx?.apiOnly ?? isApiOnlyTurn(config, turnSource),
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -447,8 +461,12 @@ export function registerPiaductDelegate(
     });
 
     return await new Promise((resolvePromise) => {
-      let stdout = "";
+      const stdout = createSubagentJsonlDecoder();
+      const stderrDecoder = new StringDecoder("utf8");
       let stderr = "";
+      const collectStderr = (text: string) => {
+        stderr += text.slice(0, MAX_RESULT_CHARS - stderr.length);
+      };
       let settled = false;
       let timedOut = false;
       let aborted = false;
@@ -484,10 +502,10 @@ export function registerPiaductDelegate(
       else params.signal?.addEventListener("abort", onAbort, { once: true });
 
       child.stdout.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
+        stdout.write(chunk);
       });
       child.stderr.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8");
+        collectStderr(stderrDecoder.write(chunk));
       });
 
       const finish = (exitCode: number | null, errMsg?: string) => {
@@ -497,7 +515,8 @@ export function registerPiaductDelegate(
         clearTimeout(timer);
         params.signal?.removeEventListener("abort", onAbort);
 
-        const parsed = parseSubagentJsonl(stdout);
+        collectStderr(stderrDecoder.end());
+        const parsed = stdout.end();
         if (parsed.usage) {
           opts?.onUsage?.({
             provider: target.provider,

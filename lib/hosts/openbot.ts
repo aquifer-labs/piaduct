@@ -26,7 +26,6 @@ const OPENBOT_HIDDEN_UTILITY_RE =
 const OPENBOT_CURRENT_MSG_SEP = "--- current message ---";
 
 const OPENBOT_ROUTINE_START_RE = /^Execute one run of an existing OpenBot routine now\./i;
-const OPENBOT_ROUTINE_MANUAL_TEST_RE = /^Run type:\s*manual Test run\b/im;
 const OPENBOT_ROUTINE_WAIT_RE = /^An event of an existing OpenBot routine continues a wait\b/i;
 
 function stripLeadingOpenBotTags(text: string): string {
@@ -81,10 +80,7 @@ export const openbotHostAdapter: HostAdapter = {
 
   classifyTurn(_raw: string, unwrapped: HostUnwrapResult): HostTurnSource | undefined {
     const trimmed = unwrapped.text.trimStart();
-    if (trimmed && OPENBOT_ROUTINE_START_RE.test(trimmed)) {
-      return OPENBOT_ROUTINE_MANUAL_TEST_RE.test(trimmed.slice(0, 800)) ? "human" : "automation";
-    }
-    if (trimmed && OPENBOT_ROUTINE_WAIT_RE.test(trimmed)) {
+    if (OPENBOT_ROUTINE_START_RE.test(trimmed) || OPENBOT_ROUTINE_WAIT_RE.test(trimmed)) {
       return "automation";
     }
     if (

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -48,7 +49,7 @@ export interface UsageStore {
   profile: string;
   updatedAt: string;
   mcpServers: Record<string, McpServerUsageEntry>;
-  skills: Record<string, CountEntry>;
+  skills: Record<string, CountEntry & { invocation_id?: string }>;
   commandPatterns: Record<string, CountEntry>;
   modelUsage: Record<string, ModelUsageEntry>;
   dailyModelUsage: Record<string, Record<string, ModelUsageEntry>>;
@@ -56,7 +57,7 @@ export interface UsageStore {
 
 export type UsageEvent =
   | { kind: "mcp"; server: string; tool: string }
-  | { kind: "skill"; name: string }
+  | { kind: "skill"; name: string; invocation_id?: string }
   | { kind: "command"; signature: string };
 
 const MAX_COMMAND_PATTERNS = 100;
@@ -143,10 +144,13 @@ export function recordUsageEvent(
     entry.tools[event.tool] = (entry.tools[event.tool] || 0) + 1;
     store.mcpServers[event.server] = entry;
   } else if (event.kind === "skill") {
-    const entry = store.skills[event.name] || { calls: 0, lastUsedAt: nowIso };
+    const entry = Object.hasOwn(store.skills, event.name)
+      ? store.skills[event.name] : { calls: 0, lastUsedAt: nowIso };
+    if (event.invocation_id && entry.invocation_id === event.invocation_id) return store;
     entry.calls += 1;
     entry.lastUsedAt = nowIso;
-    store.skills[event.name] = entry;
+    if (event.invocation_id) entry.invocation_id = event.invocation_id;
+    Object.defineProperty(store.skills, event.name, { value: entry, enumerable: true, configurable: true, writable: true });
   } else if (event.kind === "command") {
     const entry = store.commandPatterns[event.signature] || { calls: 0, lastUsedAt: nowIso };
     entry.calls += 1;
@@ -382,20 +386,21 @@ export function formatQuotaUsageReport(params: {
 }
 
 /** Extract invoked skill names from a prompt, counting Pi expanded `<skill>` blocks once and ignoring body examples. */
-export function extractSkillMentionsFromPrompt(prompt: string): string[] {
+export function extractSkillMentionsFromPrompt(prompt: string, aliases?: Map<string, string>): string[] {
   if (!prompt) return [];
   const found = new Set<string>();
   const skillBlockRe = /<skill\b([^>]*)>[\s\S]*?<\/skill>/gi;
   let outside = prompt.replace(skillBlockRe, (_whole, attrs: string) => {
     const nameMatch = /\bname\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(attrs || "");
     const rawName = (nameMatch?.[1] ?? nameMatch?.[2] ?? "").trim();
-    if (rawName) {
-      found.add(rawName);
-      return " ";
-    }
     const locMatch = /\blocation\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(attrs || "");
     const fromLoc = extractSkillNameFromPath(locMatch?.[1] ?? locMatch?.[2] ?? "");
-    if (fromLoc) found.add(fromLoc);
+    if (rawName) {
+      found.add(rawName);
+      if (fromLoc) aliases?.set(fromLoc, rawName);
+    } else if (fromLoc) {
+      found.add(fromLoc);
+    }
     return " ";
   });
 
@@ -530,6 +535,8 @@ export function registerPiaductUsageTracker(
   const collectCommandSignatures = config.launcher?.collectCommandSignatures !== false;
   const pendingBash = new Map<string, string>();
   let dirty = false;
+  const invocations = new Map<string, string>();
+  const aliases = new Map<string, string>();
 
   const record = (ev: UsageEvent) => {
     recordUsageEvent(store, ev);
@@ -541,11 +548,21 @@ export function registerPiaductUsageTracker(
     dirty = true;
   };
 
-  pi.on("before_agent_start", async (event: any) => {
-    const prompt = typeof event?.prompt === "string" ? event.prompt : "";
-    for (const name of extractSkillMentionsFromPrompt(prompt)) {
-      record({ kind: "skill", name });
-    }
+  const trackSkill = (name: string) => {
+    name = aliases.get(name) ?? name;
+    if (invocations.has(name)) return;
+    const invocation_id = randomUUID();
+    invocations.set(name, invocation_id);
+    record({ kind: "skill", name, invocation_id });
+  };
+
+  pi.on("message_start", async ({ message }) => {
+    if (message.role !== "user") return;
+    invocations.clear();
+    aliases.clear();
+    const prompt = typeof message.content === "string" ? message.content : message.content
+      .map((block) => block.type === "text" ? block.text : "").join("\n");
+    for (const name of extractSkillMentionsFromPrompt(prompt, aliases)) trackSkill(name);
   });
 
   pi.on("tool_call", async (event: ToolCallEvent) => {
@@ -564,7 +581,7 @@ export function registerPiaductUsageTracker(
             ? input.file_path
             : "";
       const skill = extractSkillNameFromPath(target);
-      if (skill) record({ kind: "skill", name: skill });
+      if (skill) trackSkill(skill);
       return;
     }
 
@@ -573,14 +590,8 @@ export function registerPiaductUsageTracker(
       if (!cmd) return;
       if (collectCommandSignatures && event.toolCallId) pendingBash.set(event.toolCallId, cmd);
       const skillRe = /[^\s"'`]*skills[\\/](?:[a-zA-Z0-9._-]+[\\/])*([a-zA-Z0-9._-]+)[\\/]SKILL\.md\b/gi;
-      const seenSkills = new Set<string>();
       let m: RegExpExecArray | null;
-      while ((m = skillRe.exec(cmd)) !== null) {
-        if (!seenSkills.has(m[1])) {
-          seenSkills.add(m[1]);
-          record({ kind: "skill", name: m[1] });
-        }
-      }
+      while ((m = skillRe.exec(cmd)) !== null) trackSkill(m[1]);
     }
   });
 
@@ -614,6 +625,8 @@ export function registerPiaductUsageTracker(
 
   pi.on("agent_end" as any, async () => {
     pendingBash.clear();
+    invocations.clear();
+    aliases.clear();
     if (!dirty) return;
     saveUsageStoreAtomic(usagePath, store);
     dirty = false;

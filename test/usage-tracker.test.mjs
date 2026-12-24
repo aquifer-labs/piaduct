@@ -106,12 +106,21 @@ test("registerPiaductUsageTracker persists on agent_end without adding prompt gu
     registerPiaductUsageTracker(fakePi, defaultProfileConfig("demo", "personal"));
 
     const promptGuidelines = [];
-    await handlers.get("before_agent_start")({
-      prompt: "Follow /skill:handoff for this check",
-      systemPromptOptions: { promptGuidelines },
+    const expandedPrompt = '<skill name="handoff" location="skills/handoff-files/SKILL.md">Handoff instructions</skill>';
+    await handlers.get("before_agent_start")?.({ prompt: expandedPrompt, systemPromptOptions: { promptGuidelines } });
+    await handlers.get("message_start")?.({
+      message: { role: "user", content: [{ type: "text", text: expandedPrompt }] },
     });
     assert.equal(promptGuidelines.length, 0);
+    await handlers.get("tool_call")({
+      toolCallId: "skill-read",
+      toolName: "read",
+      input: { path: "skills/handoff/SKILL.md" },
+    });
 
+    await handlers.get("tool_call")({
+      toolCallId: "skill-read-alias", toolName: "read", input: { path: "skills/handoff-files/SKILL.md" },
+    });
     await handlers.get("tool_call")({
       toolCallId: "tc-1",
       toolName: "mcp__my_tracker__get_issue",
@@ -132,6 +141,16 @@ test("registerPiaductUsageTracker persists on agent_end without adding prompt gu
 
     const saved = JSON.parse(fs.readFileSync(usageFile, "utf8"));
     assert.equal(saved.skills.handoff.calls, 1);
+    assert.match(saved.skills.handoff.invocation_id, /^[0-9a-f-]{36}$/);
+    assert.equal(saved.skills["handoff-files"], undefined);
+    await handlers.get("message_start")({ message: { role: "user", content: "/skill:handoff" } });
+    await handlers.get("tool_call")({
+      toolCallId: "skill-read-2", toolName: "read", input: { path: "skills/handoff/SKILL.md" },
+    });
+    await handlers.get("agent_end")();
+    const next = JSON.parse(fs.readFileSync(usageFile, "utf8"));
+    assert.equal(next.skills.handoff.calls, 2);
+    assert.notEqual(next.skills.handoff.invocation_id, saved.skills.handoff.invocation_id);
     assert.equal(saved.mcpServers.my_tracker.calls, 1);
     assert.equal(saved.commandPatterns["git status"].calls, 1);
 
@@ -315,7 +334,7 @@ test("launcher-managed mode discovers live skills and MCPs, shows active role vi
     registerPiaductPstackRoles(fakePi, cfg);
 
     // Invoke expanded skill and a new bash command; existing counter stays, new command is not recorded
-    await handlers.get("before_agent_start")({ prompt: expanded });
+    await handlers.get("message_start")({ message: { role: "user", content: expanded } });
     await handlers.get("tool_call")({
       toolCallId: "tc-win",
       toolName: "powershell",

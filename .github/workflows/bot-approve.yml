@@ -91,7 +91,8 @@ jobs:
                   steps.pr.outputs.pr_number != '' &&
                   steps.pr.outputs.pr_state == 'OPEN' &&
                   steps.pr.outputs.pr_base == 'main' &&
-                  steps.pr.outputs.pr_author == 'principalwater' &&
+                  steps.pr.outputs.pr_author == vars.PIADUCT_MAINTAINER_LOGIN &&
+                  vars.PIADUCT_MAINTAINER_LOGIN != '' &&
                   steps.pr.outputs.is_behind == 'true'
               env:
                   BOT_TOKEN: ${{ secrets.BOT_GITHUB_TOKEN }}
@@ -123,7 +124,8 @@ jobs:
                   steps.pr.outputs.pr_number != '' &&
                   steps.pr.outputs.pr_state == 'OPEN' &&
                   steps.pr.outputs.pr_base == 'main' &&
-                  steps.pr.outputs.pr_author == 'principalwater' &&
+                  steps.pr.outputs.pr_author == vars.PIADUCT_MAINTAINER_LOGIN &&
+                  vars.PIADUCT_MAINTAINER_LOGIN != '' &&
                   steps.pr.outputs.is_behind != 'true' &&
                   steps.pr.outputs.review_decision != 'APPROVED'
               env:
