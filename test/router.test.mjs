@@ -284,14 +284,14 @@ test("local triage parses JSON/word decisions and fails open on error", async ()
 
 test("formatAutoModelName disambiguates Paid API vs subscription Ultra+Codex", () => {
   const apiCfg = {
-    ...defaultProfileConfig("openbot-alwayshappyfox", "personal"),
+    ...defaultProfileConfig("openbot-api", "personal"),
     router: {
-      ...defaultProfileConfig("openbot-alwayshappyfox", "personal").router,
+      ...defaultProfileConfig("openbot-api", "personal").router,
       primaryProvider: "google",
       workerProvider: "google",
     },
   };
-  assert.equal(formatAutoModelName(apiCfg), "[Auto] Piaduct (API · openbot-alwayshappyfox)");
+  assert.equal(formatAutoModelName(apiCfg), "[Auto] Piaduct (API · openbot-api)");
 
   const ultraCfg = defaultProfileConfig("openbot", "personal");
   assert.equal(formatAutoModelName(ultraCfg), "[Auto] Piaduct (Ultra+Codex · openbot)");
@@ -384,7 +384,7 @@ test("classifyTurnSource + automationMode cover Orca, OpenBot, [Routine:*], and 
     "autonomous_wake",
   );
   assert.equal(
-    classifyTurnSource("Your teammate Wasabi (agent-d3) sent you this request through OpenBot:\nCheck ledger"),
+    classifyTurnSource("Your teammate Robin (agent-d3) sent you this request through OpenBot:\nCheck ledger"),
     "autonomous_wake",
   );
   assert.equal(
@@ -405,7 +405,7 @@ test("classifyTurnSource + automationMode cover Orca, OpenBot, [Routine:*], and 
   );
   assert.equal(
     classifyTurnSource("Execute one run of an existing OpenBot routine now.\nRoutine name: Morning Brief\nRun type: manual Test run\n--- routine task ---\nSummarize inbox."),
-    "human",
+    "automation",
   );
   assert.equal(
     classifyTurnSource("Execute one run of an existing OpenBot routine now.\nRoutine name: Night Check\nRun type: scheduled run\n--- routine task ---\n[Routine:codex] Run audit."),
@@ -473,13 +473,13 @@ test("automationMode routes routines to Paid API or Codex and selectRoute enforc
   assert.equal(apiRoute.provider, "google");
   assert.equal(apiRoute.modelId, "gemini-4-helium");
 
-  // Explicit [Routine:codex] overrides automationMode: "api"
+  // API-only profiles keep their mode even when the prompt requests Codex.
   const codexRoutine = resolveTurnRouteDecision({
     activeMode: "google",
     prompt: "[Routine:codex] Check queues",
     config: cfg,
   });
-  assert.equal(codexRoutine.mode, "codex");
+  assert.equal(codexRoutine.mode, "api");
 
   // Fail-closed ToS guard: even on continuation with previous=google-ai-ultra, autonomous turn MUST NOT pick consumer OAuth.
   const onlyConsumerReg = makeRegistry(
@@ -536,13 +536,13 @@ test("unwrapOpenBotEnvelope + classifyTurnSource isolate OpenBot XML headers, ha
     "api",
   );
 
-  // 3) Routine wrapper preceded by XML headers + [Routine:codex] -> automation_codex -> codex
+  // 3) Routine wrapper preceded by XML headers + [Routine:codex] -> automation_codex with API routing
   const wrappedRoutineCodex =
     `${memPrefix}Execute one run of an existing OpenBot routine now.\nRoutine name: Garden\nRun type: scheduled run\n--- routine task ---\n[Routine:codex] Inspect repos.`;
   assert.equal(classifyTurnSource(wrappedRoutineCodex), "automation_codex");
   assert.equal(
     resolveTurnRouteDecision({ activeMode: "google", prompt: wrappedRoutineCodex, config: cfg }).mode,
-    "codex",
+    "api",
   );
 
   // 4) Hidden finish-check, thread-title, memory-review, skill-writer, and note turns -> autonomous_wake -> codex (even if request mentions [Routine:api])
@@ -1077,7 +1077,7 @@ test("google-interactions mid-turn stream errors are annotated for retry and fai
     registry: fullReg,
     config: cfg,
   });
-  assert.equal(wakeFailover.provider, "openai-codex");
+  assert.equal(wakeFailover.provider, "google");
   assert.notEqual(wakeFailover.provider, "google-ai-ultra");
 
   // 5) Runtime extension caps message_end recoveries at 2 per run, resets on success, and avoids ping-pong.
@@ -1362,4 +1362,78 @@ test("quota exhaustion triggers idempotent annotation, cooldown, immediate Codex
   );
   assert.equal(afterReset.model.provider, "google-ai-ultra");
   assert.equal(afterReset.model.id, "gemini-4-neon");
+});
+
+test("API automation refuses missing credentials on routine, webhook, and manual test runs", async () => {
+  const base = defaultProfileConfig("automation", "personal");
+  const config = {
+    ...base,
+    router: { ...base.router, automationMode: "api", cooldownStatePath: "" },
+  };
+  let route;
+  registerPiaductRouter({
+    on() {},
+    registerVirtualModel(model) { route = model.route; },
+    registerCommand() {},
+  }, config);
+  const registry = makeRegistry(SAMPLE_MODELS, new Set(["google-ai-ultra", "antigravity", "openai-codex", "lmstudio"]));
+  for (const prompt of [
+    "Execute one run of an existing OpenBot routine now.\nRun type: scheduled run",
+    "[Webhook] Check queues",
+    "Execute one run of an existing OpenBot routine now.\nRun type: manual Test run",
+    "[Routine:codex] Check queues",
+  ]) {
+    await assert.rejects(route({
+      reason: "user", messages: [{ role: "user", content: prompt }],
+    }, { modelRegistry: registry }), /no authenticated policy-compliant model found/);
+  }
+  for (const reason of ["continuation", "retry"]) {
+    await assert.rejects(route({
+      reason,
+      previous: { model: SAMPLE_MODELS[8] },
+      failed: { model: SAMPLE_MODELS[3], message: { errorMessage: "Google stream error" } },
+    }, { modelRegistry: registry }), /no authenticated policy-compliant model found/);
+  }
+});
+
+test("automation honors explicit provider allowlists, blocks, and credential type", () => {
+  const base = defaultProfileConfig("automation", "personal");
+  const config = {
+    ...base,
+    allowedProviders: ["vendor-api", "google", "openai-codex"],
+    blockedProviders: ["google"],
+    router: { ...base.router, automationMode: "api", consumerOAuthProviders: [] },
+  };
+  const registry = makeRegistry([...SAMPLE_MODELS, { provider: "vendor-api", id: "worker" }],
+    new Set(["google", "openai-codex", "vendor-api"]));
+  const select = () => selectRoute({ mode: "api", reason: "user", turnSource: "automation", registry, config });
+  assert.equal(select().provider, "vendor-api");
+  registry.isUsingOAuth = (model) => model.provider === "vendor-api";
+  assert.throws(select, /no authenticated policy-compliant model found/);
+});
+
+test("manual automation refuses a blocked physical model before dispatch", async () => {
+  const handlers = new Map();
+  const base = defaultProfileConfig("automation", "personal");
+  const config = { ...base, router: { ...base.router, automationMode: "api" } };
+  registerPiaductRouter({
+    on: (name, handler) => handlers.set(name, handler),
+    registerVirtualModel() {},
+    registerCommand() {},
+  }, config);
+  const notices = [];
+  const ctx = {
+    model: SAMPLE_MODELS[8],
+    modelRegistry: makeRegistry(SAMPLE_MODELS, new Set(["openai-codex", "google"])),
+    ui: { notify: (message) => notices.push(message) },
+    abort: () => { ctx.aborted = true; },
+  };
+  const prompt = "Execute one run of an existing OpenBot routine now.\nRun type: manual Test run";
+  assert.deepEqual(await handlers.get("input")({ text: prompt }, ctx), { action: "handled" });
+  assert.match(notices[0], /blocked for API-only automation/);
+  await handlers.get("before_agent_start")({ prompt }, ctx);
+  assert.equal(ctx.aborted, true);
+  assert.equal(await handlers.get("input")({ text: "Human request" }, ctx), undefined);
+  ctx.model = SAMPLE_MODELS[3];
+  assert.equal(await handlers.get("input")({ text: prompt }, ctx), undefined);
 });

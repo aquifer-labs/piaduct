@@ -261,3 +261,48 @@ test("registerPiaductDelegate skips /second-opinion when launcher owns it and ke
   );
   assert.deepEqual(preRegisteredCmds, []);
 });
+
+test("streaming worker decoder handles split UTF-8, large streams, and an unterminated final record", async () => {
+  const { createSubagentJsonlDecoder } = await import("../extensions/delegate.ts");
+  const decoder = createSubagentJsonlDecoder();
+  const assistant = (text) => JSON.stringify({
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "text", text }], usage: { output: 1 } },
+  });
+  const batch = Buffer.from((assistant("interim") + "\n").repeat(1000));
+  for (let i = 0; i < 100; i += 1) decoder.write(batch);
+  const piece = Buffer.from("x".repeat(1024 * 1024));
+  for (let i = 0; i < 4; i += 1) decoder.write(piece);
+  decoder.write(Buffer.from("\n"));
+  for (const byte of Buffer.from(assistant("물 and Привет"))) decoder.write(Buffer.of(byte));
+  assert.deepEqual(decoder.end(), {
+    text: "물 and Привет", turns: 100001, error: undefined,
+    usage: { input: 0, output: 100001, cacheRead: 0, cost: 0 },
+  });
+  assert.ok(parseSubagentJsonl(assistant("x".repeat(100_000))).text.length <= 30_000);
+});
+
+test("automated delegate checks credentials before spawning and blocks explicit OAuth targets", async () => {
+  const { registerPiaductDelegate } = await import("../extensions/delegate.ts");
+  const base = defaultProfileConfig("automation", "personal");
+  const config = { ...base, router: { ...base.router, automationMode: "api" } };
+  let tool;
+  registerPiaductDelegate({ on() {}, registerTool(spec) { tool = spec; } }, config, {
+    turnSource: "automation",
+  });
+  const registry = {
+    find: (provider, id) => ({ provider, id }),
+    hasConfiguredAuth: (model) => model.provider !== "google",
+  };
+  const ctx = { cwd: process.cwd(), modelRegistry: registry };
+  const run = (params) => tool.execute("test", { role: "codex", task: "Test", ...params }, undefined, undefined, ctx);
+  const missing = await run({});
+  assert.equal(missing.isError, true);
+  assert.match(missing.content[0].text, /google\/.*not available or authenticated/i);
+  const blocked = await run({ provider: "openai-codex" });
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.content[0].text, /blocked for API-only automation/);
+  const consumer = await run({ provider: "ANTIGRAVITY" });
+  assert.equal(consumer.isError, true);
+  assert.match(consumer.content[0].text, /ToS guard/);
+});

@@ -167,6 +167,7 @@ export interface RouteCandidateResult {
 export interface MinimalModelRegistry {
   find(provider: string, modelId: string): unknown | undefined;
   hasConfiguredAuth?(model: any): boolean;
+  isUsingOAuth?(model: any): boolean;
   getAll?(): Array<{ provider: string; id: string }>;
   getAvailable?(): Array<{ provider: string; id: string }>;
 }
@@ -244,12 +245,14 @@ export function classifyTurnSource(
   const trimmed = text.trimStart();
   if (trimmed) {
     if (adapters.some((a) => a.isUtilityPrompt?.(trimmed))) {
-      return "autonomous_wake";
+      return env.PIADUCT_AUTOMATION === "1" ? "automation" : "autonomous_wake";
     }
     const window = extractInlineDirectiveWindow(trimmed);
     if (/^\s*\[(?:Routine|Automation):api\]/im.test(window)) return "automation_api";
     if (/^\s*\[(?:Routine|Automation):codex\]/im.test(window)) return "automation_codex";
   }
+
+  if (env.PIADUCT_AUTOMATION === "1") return "automation";
 
   for (const adapter of adapters) {
     const unwrapped = hostResults.get(adapter.id) ?? { text: trimmed };
@@ -258,7 +261,7 @@ export function classifyTurnSource(
     if (classified === "autonomous_wake") return "autonomous_wake";
   }
 
-  if (env.PIADUCT_AUTOMATION === "1" || (trimmed && GENERIC_AUTOMATION_PREFIX_RE.test(trimmed))) {
+  if (GENERIC_AUTOMATION_PREFIX_RE.test(trimmed)) {
     return "automation";
   }
   if (
@@ -287,7 +290,7 @@ export function resolveTurnRouteDecision(params: {
   const wakeMode = normalizeRouterMode(params.config.router?.autonomousWakeMode);
   const autoMode = normalizeRouterMode(params.config.router?.automationMode) ?? wakeMode;
 
-  if (turnSource === "automation_api") {
+  if (isApiOnlyTurn(params.config, turnSource, params.activeMode)) {
     return { mode: "api", turnSource };
   }
   if (turnSource === "automation_codex") {
@@ -606,11 +609,48 @@ export function buildCandidates(
   ];
 }
 
-function modelHasAuth(registry: MinimalModelRegistry, model: any): boolean {
-  if (typeof registry.hasConfiguredAuth === "function") {
-    return registry.hasConfiguredAuth(model);
+export function isApiOnlyTurn(
+  config: PiaductProfileConfig,
+  source: TurnSource,
+  mode?: RouterMode,
+): boolean {
+  if (source === "human") return false;
+  if (source === "autonomous_wake") {
+    return (mode ?? config.router?.autonomousWakeMode) === "api";
   }
-  return true;
+  return source === "automation_api" ||
+    (config.router?.automationMode ?? config.router?.autonomousWakeMode ?? mode) === "api";
+}
+
+export function isTurnProviderAllowed(
+  provider: string,
+  config: PiaductProfileConfig,
+  source: TurnSource,
+  apiOnly: boolean,
+): ReturnType<typeof isProviderAllowed> {
+  const id = provider.trim().toLowerCase();
+  if (source !== "human" && ["google-ai-ultra", "antigravity", ...(config.router?.consumerOAuthProviders || [])]
+    .some((name) => name.trim().toLowerCase() === id)) {
+    return { allowed: false, reason: `Piaduct ToS guard: consumer provider "${provider}" is blocked for ${source}.` };
+  }
+  if (apiOnly && (id === "openai-codex" ||
+    (!config.allowedProviders?.some((name) => name.trim()) &&
+      id !== (config.router?.apiProvider || "google").trim().toLowerCase()))) {
+    return { allowed: false, reason: `Provider "${provider}" is blocked for API-only automation.` };
+  }
+  return isProviderAllowed(provider, config);
+}
+
+export function modelHasAuth(
+  registry: MinimalModelRegistry,
+  model: any,
+  source: TurnSource,
+  apiOnly: boolean,
+): boolean {
+  if (model.provider === "piaduct" || (apiOnly && registry.isUsingOAuth?.(model))) return false;
+  return registry.hasConfiguredAuth?.(model) ??
+    registry.getAvailable?.().some((available) => available.provider === model.provider && available.id === model.id) ??
+    (source === "human");
 }
 
 /** Pure route selector shared between extension runtime and unit tests. */
@@ -646,26 +686,21 @@ export function selectRoute(params: {
   } = params;
   const judgeModel = config.router?.judgeModel || "gpt-6.3-astra";
 
-  // Fail-closed ToS guard: autonomous wakes and scheduled automations must never select or fall back
-  // to consumer OAuth Google tiers even if previous sticky state or retries point there.
-  const consumerOAuth = config.router?.consumerOAuthProviders ?? ["google-ai-ultra", "antigravity"];
-  const effectivePolicy: Pick<PiaductProfileConfig, "allowedProviders" | "blockedProviders"> =
-    turnSource !== "human" && consumerOAuth.length > 0
-      ? {
-          allowedProviders: config.allowedProviders,
-          blockedProviders: Array.from(
-            new Set([...(config.blockedProviders || []), ...consumerOAuth]),
-          ),
-        }
-      : config;
+  const errMsg = failedErrorMessage ?? failed?.message?.errorMessage;
+  if (reason === "retry" && classifyAssistantError(errMsg) === "compaction_livelock") {
+    throw new Error("compaction_livelock");
+  }
+  const apiOnly = isApiOnlyTurn(config, turnSource, mode);
+  const providerAllowed = (provider: string) => isTurnProviderAllowed(provider, config, turnSource, apiOnly).allowed;
+  const hasAuth = (model: unknown) => modelHasAuth(registry, model, turnSource, apiOnly);
 
   // 1. Preserve prompt cache during tool-loop continuations if previous physical model is still permitted and not in cooldown.
   if (reason !== "user" && reason !== "retry" && previous?.model?.provider) {
-    const prevAllowed = isProviderAllowed(previous.model.provider, effectivePolicy);
+    const prevAllowed = providerAllowed(previous.model.provider);
     if (
-      prevAllowed.allowed &&
+      prevAllowed &&
       !cooledDownProviders?.has(previous.model.provider) &&
-      modelHasAuth(registry, previous.model)
+      hasAuth(previous.model)
     ) {
       return {
         provider: previous.model.provider,
@@ -678,7 +713,7 @@ export function selectRoute(params: {
     }
   }
 
-  const candidates = buildCandidates(mode, virtualThinking, config);
+  const candidates = buildCandidates(apiOnly ? "api" : mode, virtualThinking, config);
   const failedKey = failed?.model ? `${failed.model.provider}/${failed.model.id}` : null;
   const failedProvider = failed?.model?.provider || null;
   const failedSet = new Set<string>(previousFailedModels || []);
@@ -702,11 +737,11 @@ export function selectRoute(params: {
       if (opts.skipCooledDown && cooledDownProviders?.has(c.provider)) {
         continue;
       }
-      if (!isProviderAllowed(c.provider, effectivePolicy).allowed) {
+      if (!providerAllowed(c.provider)) {
         continue;
       }
       const found = registry.find(c.provider, c.modelId);
-      if (found && modelHasAuth(registry, found)) {
+      if (found && hasAuth(found)) {
         return {
           provider: c.provider,
           modelId: c.modelId,
@@ -721,7 +756,6 @@ export function selectRoute(params: {
   // Retry the same compliant model up to `maxSameModelTransientRetries` (default 3) on transient
   // network/TLS/timeout drops to protect prompt caches across short cellular/Wi-Fi handoffs before failing over.
   const maxSameModelRetries = Math.min(10, Math.max(0, config.router?.maxSameModelTransientRetries ?? 3));
-  const errMsg = failedErrorMessage ?? failed?.message?.errorMessage;
   const isTransient = reason === "retry" && Boolean(failedKey) && isTransientTransportError(errMsg);
   const prevCount =
     failedKey && previousTransientRetryKey === failedKey ? (previousTransientRetryCount ?? 1) : 0;
@@ -777,7 +811,7 @@ export function selectRoute(params: {
       [false, false],
     ] as const) {
       for (const m of registry.getAvailable()) {
-        if (mode !== "judge" && m.id === judgeModel) {
+        if ((apiOnly || mode !== "judge") && m.id === judgeModel) {
           continue;
         }
         if (skipFailedInFallback && failedSet.has(`${m.provider}/${m.id}`)) {
@@ -786,7 +820,7 @@ export function selectRoute(params: {
         if (skipCooledInFallback && cooledDownProviders?.has(m.provider)) {
           continue;
         }
-        if (isProviderAllowed(m.provider, effectivePolicy).allowed) {
+        if (providerAllowed(m.provider) && hasAuth(m)) {
           return {
             provider: m.provider,
             modelId: m.id,
@@ -801,7 +835,7 @@ export function selectRoute(params: {
   }
 
   throw new Error(
-    `Piaduct router (${config.profileName}/${mode}): no authenticated policy-compliant model found for turnSource=${turnSource}. Run /login google-ai-ultra, /login openai-codex, configure GEMINI_API_KEY, or start a local OpenAI-compatible server.`,
+    `Piaduct router (${config.profileName}/${mode}): no authenticated policy-compliant model found for turnSource=${turnSource}. Configure credentials for a permitted provider.`,
   );
 }
 
@@ -823,6 +857,7 @@ export function resolvePersistedRouterMode(
 export interface PiaductTurnContext {
   turnSource: TurnSource;
   lastProvider?: string;
+  apiOnly?: boolean;
 }
 
 const ORCHESTRATOR_GUIDELINE =
@@ -838,8 +873,9 @@ export function registerPiaductRouter(
 ): void {
   const defaultMode: RouterMode =
     normalizeRouterMode(config.router?.defaultMode) ||
-    (config.profileKind === "corporate" ? "codex" : "google");
+    (config.profileKind !== "personal" ? "codex" : "google");
   let activeMode: RouterMode = defaultMode;
+  let turnDecision: ReturnType<typeof resolveTurnRouteDecision> | undefined;
   let localModelOverride: string | undefined;
   let triageOverride: boolean | undefined;
   let streamRecoveryAttempts = 0;
@@ -885,15 +921,40 @@ export function registerPiaductRouter(
   };
 
   pi.on("session_start", async (_event, ctx) => {
-    if (turnCtx) turnCtx.turnSource = "human";
+    turnDecision = undefined;
+    if (turnCtx) {
+      turnCtx.turnSource = "human";
+      turnCtx.apiOnly = undefined;
+    }
     resetRecoveryState();
     const branch = ctx.sessionManager?.getBranch?.();
     activeMode = resolvePersistedRouterMode(branch, defaultMode);
     syncRouterStatus(ctx);
   });
 
+  const refusePhysicalRoute = (decision: ReturnType<typeof resolveTurnRouteDecision>, ctx?: ExtensionContext) => {
+    const model = ctx?.model;
+    if (!model || decision.turnSource === "human" || (model.provider === "piaduct" && model.id === "auto")) return;
+    const cfg = effectiveConfig();
+    const apiOnly = isApiOnlyTurn(cfg, decision.turnSource, decision.mode);
+    const gate = isTurnProviderAllowed(model.provider, cfg, decision.turnSource, apiOnly);
+    if (gate.allowed && modelHasAuth(ctx.modelRegistry, model, decision.turnSource, apiOnly)) return;
+    const reason = gate.reason ?? "No permitted credentials are configured for the selected provider.";
+    ctx.ui?.notify?.(`Piaduct: ${reason} Select piaduct/auto to route this request.`, "error");
+    return true;
+  };
+
+  pi.on("input", async (event, ctx) => {
+    const decision = resolveTurnRouteDecision({ activeMode, prompt: event.text, config });
+    if (refusePhysicalRoute(decision, ctx)) return { action: "handled" };
+  });
+
   pi.on("agent_start", async () => {
     resetRecoveryState();
+  });
+
+  pi.on("turn_start", async (_event, ctx) => {
+    if (turnDecision && refusePhysicalRoute(turnDecision, ctx)) ctx.abort();
   });
 
   pi.on("message_end", async (event: any) => {
@@ -902,6 +963,10 @@ export function registerPiaductRouter(
     if (msg.stopReason !== "error") {
       resetRecoveryState();
       return;
+    }
+    if (classifyAssistantError(msg.errorMessage) === "compaction_livelock") {
+      // Pi sees raw error text, including any embedded retry or overflow triggers.
+      return { message: { ...msg, errorMessage: "compaction_livelock" } };
     }
     const annotated = annotateRetryableStreamError(msg);
     if (!annotated) {
@@ -939,10 +1004,17 @@ export function registerPiaductRouter(
     return { message: annotated.message };
   });
 
-  pi.on("before_agent_start", async (event: any) => {
-    if (turnCtx && typeof event?.prompt === "string") {
-      turnCtx.turnSource = classifyTurnSource(event.prompt);
+  pi.on("before_agent_start", async (event: any, ctx) => {
+    turnDecision = resolveTurnRouteDecision({
+      activeMode,
+      prompt: event?.prompt ?? extractLastUserPrompt([{ role: "user", content: event?.message?.content }]),
+      config,
+    });
+    if (turnCtx) {
+      turnCtx.turnSource = turnDecision.turnSource;
+      turnCtx.apiOnly = isApiOnlyTurn(config, turnDecision.turnSource, turnDecision.mode);
     }
+    if (refusePhysicalRoute(turnDecision, ctx)) ctx?.abort?.();
     if (
       activeMode === "orchestrator" &&
       (turnCtx?.turnSource ?? "human") === "human" &&
@@ -972,8 +1044,14 @@ export function registerPiaductRouter(
     async route(request, ctx) {
       const cfg = effectiveConfig();
       const lastPrompt = extractLastUserPrompt((request as any).messages);
-      const decision = resolveTurnRouteDecision({ activeMode, prompt: lastPrompt, config: cfg });
-      if (turnCtx) turnCtx.turnSource = decision.turnSource;
+      const decision = (request.reason !== "user" || !lastPrompt) && turnDecision
+        ? turnDecision
+        : resolveTurnRouteDecision({ activeMode, prompt: lastPrompt, config: cfg });
+      turnDecision = decision;
+      if (turnCtx) {
+        turnCtx.turnSource = decision.turnSource;
+        turnCtx.apiOnly = isApiOnlyTurn(cfg, decision.turnSource, decision.mode);
+      }
       let routeMode =
         request.reason === "user" || request.reason === "retry" || decision.turnSource !== "human"
           ? decision.mode

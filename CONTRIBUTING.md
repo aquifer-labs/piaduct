@@ -23,3 +23,6 @@ Keep each pull request focused on one problem. Give it a short title such as `fi
 Fill in **How it was verified** in the [PR template](.github/pull_request_template.md). Include the commands actually run, their results, and any relevant skips. Give a short redacted CLI transcript or test output when it shows the user-visible change. The PR description check flags empty verification sections and runs again after edits. Reviewers assess the evidence itself. Keep unrelated refactors in a separate PR. Recheck affected behavior after addressing review feedback and check CI on the latest revision.
 
 Piaduct uses the Developer Certificate of Origin. Sign off every commit with `git commit -s` to certify that you have the right to submit the contribution under Apache-2.0.
+
+Repositories that use the bot approval and merge workflows must set the
+`PIADUCT_MAINTAINER_LOGIN` repository variable to the authorized GitHub login.

@@ -71,8 +71,6 @@ export PIADUCT_PROFILE="$PROFILE"
 export PI_CODING_AGENT_DIR="$PROFILES_ROOT/$PROFILE"
 export PI_CODING_AGENT_SESSION_DIR="$PI_CODING_AGENT_DIR/sessions"
 
-mkdir -p "$PI_CODING_AGENT_DIR" "$PI_CODING_AGENT_SESSION_DIR"
-
 PROFILE_JSON="$CONFIG_ROOT/$PROFILE.json"
 if [ -f "$PROFILE_JSON" ] && [ -z "${PIADUCT_PROFILE_CONFIG:-}" ]; then
   export PIADUCT_PROFILE_CONFIG="$PROFILE_JSON"
@@ -84,6 +82,36 @@ if [ -z "${ARTESIAN_CONFIG:-}" ]; then
     export ARTESIAN_CONFIG="$ARTESIAN_PROFILE_TOML"
   fi
 fi
+
+if [ -n "${PIADUCT_PROFILE_CONFIG:-}" ]; then
+  NODE_EXEC="${NODE_BIN:-$(command -v node || true)}"
+  if [ -z "$NODE_EXEC" ] || [ ! -x "$NODE_EXEC" ]; then
+    echo "piaduct: cannot validate profile without node" >&2
+    exit 127
+  fi
+  "$NODE_EXEC" --input-type=module -e '
+    import { existsSync } from "node:fs";
+    import { pathToFileURL } from "node:url";
+    const { loadProfileConfig } = await import(pathToFileURL(process.argv[1]));
+    try {
+      const expected = process.argv[2];
+      if (expected !== process.env.PIADUCT_PROFILE_CONFIG && existsSync(expected)) {
+        const { config, warnings } = loadProfileConfig({ ...process.env, PIADUCT_PROFILE_CONFIG: expected });
+        if (warnings.length) throw new Error(warnings.join("\n"));
+        if (config.envBindings !== undefined || ["isolated", "nda"].includes(config.profileKind)) {
+          throw new Error("Piaduct isolated profile cannot inherit a different profile config.");
+        }
+      }
+      const { warnings } = loadProfileConfig();
+      if (warnings.length) throw new Error(warnings.join("\n"));
+    } catch (error) {
+      console.error(error.message);
+      process.exitCode = 2;
+    }
+  ' "$CMD_DIR/lib/profile-config.ts" "$PROFILE_JSON"
+fi
+
+mkdir -p "$PI_CODING_AGENT_DIR" "$PI_CODING_AGENT_SESSION_DIR"
 
 PI_EXEC="${PI_BIN:-}"
 if [ -z "$PI_EXEC" ]; then

@@ -10,7 +10,9 @@ import {
   formatMeterStatus,
   pruneOldScratchEntries,
   pruneOldSpillFiles,
+  registerPiaductBudgetMeter,
 } from "../extensions/budget-meter.ts";
+import { defaultProfileConfig } from "../lib/profile-config.ts";
 
 test("spills oversized output to private file and preserves head + tail", () => {
   const spillDir = fs.mkdtempSync(path.join(os.tmpdir(), "piaduct-spill-test-"));
@@ -114,5 +116,103 @@ test("pruneOldScratchEntries removes old entries inside piaduct/scratch and refu
     assert.equal(fs.existsSync(path.join(safeScratch, "fresh-dir")), true);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+function budgetFixture(t, maxChars = 24_000) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "piaduct-budget-"));
+  const cwd = path.join(root, "workspace");
+  fs.mkdirSync(cwd);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const previous = process.env.PIADUCT_SPILL_DIR;
+  process.env.PIADUCT_SPILL_DIR = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PIADUCT_SPILL_DIR;
+    else process.env.PIADUCT_SPILL_DIR = previous;
+  });
+  const mount = (profileName = "demo") => {
+    const handlers = new Map();
+    registerPiaductBudgetMeter({
+      on: (name, handler) => handlers.set(name, handler),
+      registerCommand() {},
+    }, { ...defaultProfileConfig(profileName), toolResultMaxChars: maxChars });
+    return handlers;
+  };
+  const ctx = (id = "session-a") => ({ cwd, sessionManager: { getSessionId: () => id } });
+  return { root, cwd, mount, ctx };
+}
+
+const toolOutput = (toolName, ...texts) => ({
+  toolName, toolCallId: "call/1", input: {}, content: texts.map((text) => ({ type: "text", text })),
+});
+const contextSize = (result) => result.content.reduce((n, block) => n + (block.text?.length ?? 0), 0) +
+  (JSON.stringify(result.structuredContent)?.length ?? 0);
+
+test("budget spills largest blocks first and shares the limit with later MCP results", async (t) => {
+  const { root, mount, ctx } = budgetFixture(t);
+  const handlers = mount();
+  const result = handlers.get("tool_result");
+  const read = toolOutput("read", ...[22_000, 23_000, 21_000, 23_100, 23_200].map((n) => "x".repeat(n)));
+  const compact = await result(read, ctx());
+  assert.ok(compact && contextSize(compact) <= 24_000);
+  const spill = compact.details.piaductOutput.spillPath;
+  assert.ok(spill.startsWith(root + path.sep));
+  if (process.platform !== "win32") assert.equal(fs.statSync(spill).mode & 0o777, 0o600);
+  const stored = JSON.parse(fs.readFileSync(spill, "utf8"));
+  assert.deepEqual(stored.blocks.map((block) => block.text.length), [23_200, 23_100, 23_000, 22_000]);
+
+  const mcp = toolOutput("mcp__catalog__search", "m".repeat(100_000));
+  const next = await result(mcp, ctx());
+  assert.ok(contextSize(compact) + contextSize(next) <= 24_000);
+  assert.equal(JSON.parse(fs.readFileSync(next.details.piaductOutput.spillPath)).blocks[0].text.length, 100_000);
+});
+
+test("MCP structured spills preserve errors, counts, pagination, and evidence IDs", async (t) => {
+  const { mount, ctx } = budgetFixture(t);
+  const info = {
+    totalCount: 123, pagination: { nextCursor: "page-two", hasMore: true },
+    evidence_ids: ["proof-123"], error: { code: "partial", message: "Some records unavailable" },
+  };
+  const event = {
+    ...toolOutput("catalog/search", "partial results"),
+    isError: true, details: { providerCode: 42 },
+    structuredContent: { ...info, items: ["z".repeat(100_000)] },
+  };
+  const result = await mount().get("tool_result")(event, ctx());
+  assert.ok(contextSize(result) <= 24_000);
+  assert.deepEqual(result.structuredContent, info);
+  assert.equal(result.details.providerCode, 42);
+  assert.deepEqual(JSON.parse(fs.readFileSync(result.details.piaductOutput.spillPath)).structuredContent,
+    event.structuredContent);
+});
+
+test("spill cache reuses verified local reads and invalidates on mutations and scope changes", async (t) => {
+  const { root, cwd, mount, ctx } = budgetFixture(t);
+  fs.writeFileSync(path.join(cwd, "data.txt"), "test");
+  fs.writeFileSync(path.join(cwd, ".env"), "test");
+  const outside = path.join(root, "outside.txt");
+  fs.writeFileSync(outside, "test");
+  const handlers = mount();
+  const bigRead = { ...toolOutput("read", "a".repeat(30_000)), input: { path: "data.txt" } };
+  const run = async (event = bigRead, scope = ctx(), hooks = handlers) => {
+    await hooks.get("turn_start")({}, scope);
+    return (await hooks.get("tool_result")(event, scope)).details.piaductOutput.spillPath;
+  };
+  const first = await run();
+  assert.equal(await run(), first);
+  await handlers.get("tool_call")({ toolName: "write" }, ctx());
+  const afterWrite = await run();
+  assert.notEqual(afterWrite, first);
+  const sessionB = await run(bigRead, ctx("session-b"));
+  const otherBoundary = await run(bigRead, ctx(), mount("other"));
+  assert.notEqual(path.dirname(sessionB), path.dirname(afterWrite));
+  assert.notEqual(path.dirname(path.dirname(otherBoundary)), path.dirname(path.dirname(afterWrite)));
+  for (const input of [{ path: ".env" }, { path: outside }]) {
+    const event = { ...bigRead, input };
+    assert.notEqual(await run(event), await run(event));
+  }
+  for (const name of ["bash", "catalog/approve", "catalog/update"]) {
+    const event = toolOutput(name, "a".repeat(30_000));
+    assert.notEqual(await run(event), await run(event));
   }
 });
