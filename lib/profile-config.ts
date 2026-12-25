@@ -50,11 +50,36 @@ export interface RouterProfileConfig {
   cooldownStatePath?: string;
 }
 
+export type ArtesianAutonomyProfile = "advisory" | "assisted" | "autonomous";
+
+export const DEFAULT_ARTESIAN_CORE_EAGER_TOOLS: readonly string[] = [
+  "memory.context",
+  "memory.store",
+  "memory.revise",
+  "memory.find",
+];
+
+const VALID_ARTESIAN_AUTONOMY_PROFILES = new Set<ArtesianAutonomyProfile>([
+  "advisory",
+  "assisted",
+  "autonomous",
+]);
+
 export interface ArtesianProfileConfig {
   enabled?: boolean;
   binary?: string;
   anchorOnCompact?: boolean;
   dreamOnCompact?: boolean;
+  /** Core eager MCP tools exposed up front (Artesian v0.8+/v1.0 defaults to 4). */
+  coreEagerTools?: string[];
+  /** Enable Artesian telemetry_v2 reporting when supported by the runtime. */
+  telemetryV2?: boolean;
+  /** Enable Pi-side Artesian lifecycle hooks (overridden to false by ARTESIAN_PI_LIFECYCLE=0). */
+  lifecycleHooks?: boolean;
+  /** Memory autonomy mode for Artesian integration. */
+  autonomyProfile?: ArtesianAutonomyProfile;
+  /** Optional path to Artesian's scoped 0600 candidate queue file. */
+  candidateQueuePath?: string;
 }
 
 export interface ExternalPreToolHookConfig {
@@ -184,6 +209,10 @@ export function defaultProfileConfig(
       binary: "artesian",
       anchorOnCompact: true,
       dreamOnCompact: false,
+      coreEagerTools: [...DEFAULT_ARTESIAN_CORE_EAGER_TOOLS],
+      telemetryV2: true,
+      lifecycleHooks: true,
+      autonomyProfile: "assisted",
     },
   };
 }
@@ -262,6 +291,76 @@ export function validateProfileEnvBindings(
   }
 }
 
+function mergeArtesianConfig(
+  base: ArtesianProfileConfig,
+  parsed: ArtesianProfileConfig | undefined,
+  env: Record<string, string | undefined>,
+): ArtesianProfileConfig {
+  if (parsed !== undefined && (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))) {
+    throw new Error("Piaduct artesian config must be an object.");
+  }
+  const out: ArtesianProfileConfig = {
+    ...base,
+    ...(parsed || {}),
+    coreEagerTools: [...(base.coreEagerTools || DEFAULT_ARTESIAN_CORE_EAGER_TOOLS)],
+  };
+  if (parsed) {
+    if (parsed.coreEagerTools !== undefined) {
+      if (
+        !Array.isArray(parsed.coreEagerTools) ||
+        !parsed.coreEagerTools.every((tool) => typeof tool === "string" && tool.trim().length > 0)
+      ) {
+        throw new Error("Piaduct artesian.coreEagerTools must be an array of tool names.");
+      }
+      out.coreEagerTools = parsed.coreEagerTools.map((tool) => tool.trim());
+    }
+    if (parsed.telemetryV2 !== undefined) {
+      if (typeof parsed.telemetryV2 !== "boolean") {
+        throw new Error("Piaduct artesian.telemetryV2 must be a boolean.");
+      }
+      out.telemetryV2 = parsed.telemetryV2;
+    }
+    if (parsed.lifecycleHooks !== undefined) {
+      if (typeof parsed.lifecycleHooks !== "boolean") {
+        throw new Error("Piaduct artesian.lifecycleHooks must be a boolean.");
+      }
+      out.lifecycleHooks = parsed.lifecycleHooks;
+    }
+    if (parsed.autonomyProfile !== undefined) {
+      if (
+        typeof parsed.autonomyProfile !== "string" ||
+        !VALID_ARTESIAN_AUTONOMY_PROFILES.has(parsed.autonomyProfile as ArtesianAutonomyProfile)
+      ) {
+        throw new Error("Piaduct artesian.autonomyProfile must be advisory, assisted, or autonomous.");
+      }
+      out.autonomyProfile = parsed.autonomyProfile as ArtesianAutonomyProfile;
+    }
+    if (parsed.candidateQueuePath !== undefined) {
+      if (typeof parsed.candidateQueuePath !== "string" || !parsed.candidateQueuePath.trim()) {
+        throw new Error("Piaduct artesian.candidateQueuePath must be a non-empty path string.");
+      }
+      out.candidateQueuePath = expandEnvAndHome(parsed.candidateQueuePath.trim(), env).value;
+    }
+  }
+  const envLifecycle = parseBoolFlag(env.ARTESIAN_PI_LIFECYCLE);
+  if (envLifecycle === false) {
+    out.lifecycleHooks = false;
+  } else if (envLifecycle === true && parsed?.lifecycleHooks === undefined) {
+    out.lifecycleHooks = true;
+  }
+  return out;
+}
+
+/** True when Artesian lifecycle hooks may run (respects ARTESIAN_PI_LIFECYCLE=0 host-managed invariant). */
+export function isArtesianLifecycleEnabled(
+  config: Pick<PiaductProfileConfig, "artesian">,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (config.artesian?.enabled === false) return false;
+  if (parseBoolFlag(env.ARTESIAN_PI_LIFECYCLE) === false) return false;
+  return config.artesian?.lifecycleHooks !== false;
+}
+
 /** Load profile config from `PIADUCT_PROFILE_CONFIG` (if present), merging safe defaults. */
 export function loadProfileConfig(
   env: Record<string, string | undefined> = process.env,
@@ -271,7 +370,11 @@ export function loadProfileConfig(
     profileName === "personal" || profileName === "home" ? "personal" : "corporate";
   const defaults = defaultProfileConfig(profileName, inferredKind);
   const envLauncher = mergeLauncherConfig(undefined, env);
-  const defaultsWithEnv = envLauncher ? { ...defaults, launcher: envLauncher } : defaults;
+  const defaultsWithEnv: PiaductProfileConfig = {
+    ...defaults,
+    ...(envLauncher ? { launcher: envLauncher } : {}),
+    artesian: mergeArtesianConfig(defaults.artesian || {}, undefined, env),
+  };
   const warnings: string[] = [];
 
   const configPathRaw = env.PIADUCT_PROFILE_CONFIG?.trim();
@@ -386,10 +489,7 @@ export function loadProfileConfig(
       ...base.router,
       ...(parsed.router || {}),
     },
-    artesian: {
-      ...base.artesian,
-      ...(parsed.artesian || {}),
-    },
+    artesian: mergeArtesianConfig(base.artesian || {}, parsed.artesian, env),
   };
   return { config: merged, warnings };
 }

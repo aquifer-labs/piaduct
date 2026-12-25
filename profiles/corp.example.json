@@ -32,6 +32,15 @@
     "enabled": true,
     "binary": "artesian",
     "anchorOnCompact": true,
-    "dreamOnCompact": false
+    "dreamOnCompact": false,
+    "coreEagerTools": [
+      "memory.context",
+      "memory.store",
+      "memory.revise",
+      "memory.find"
+    ],
+    "telemetryV2": true,
+    "lifecycleHooks": true,
+    "autonomyProfile": "advisory"
   }
 }
