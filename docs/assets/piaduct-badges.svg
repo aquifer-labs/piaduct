@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 712 28" width="712" height="28" role="img" aria-label="Piaduct badges">
+  <g font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif" font-size="11.5" font-weight="600" style="font-variant-numeric: tabular-nums;">
+    <rect x="0.5" y="2" width="72" height="24" rx="6" fill="#EAF4F0" stroke="#B6D7C9"/>
+    <text x="36.5" y="18" text-anchor="middle" fill="#145A43">v0.0.6</text>
+
+    <rect x="80.5" y="2" width="84" height="24" rx="6" fill="#F8FAFC" stroke="#D4DCE6"/>
+    <text x="122.5" y="18" text-anchor="middle" fill="#252C38">Node 24+</text>
+
+    <rect x="172.5" y="2" width="74" height="24" rx="6" fill="#F8FAFC" stroke="#D4DCE6"/>
+    <text x="209.5" y="18" text-anchor="middle" fill="#252C38">Pi 1.10+</text>
+
+    <rect x="254.5" y="2" width="102" height="24" rx="6" fill="#F8FAFC" stroke="#D4DCE6"/>
+    <text x="305.5" y="18" text-anchor="middle" fill="#252C38">Env Isolation</text>
+
+    <rect x="364.5" y="2" width="112" height="24" rx="6" fill="#F8FAFC" stroke="#D4DCE6"/>
+    <text x="420.5" y="18" text-anchor="middle" fill="#252C38">Scoped Spills</text>
+
+    <rect x="484.5" y="2" width="116" height="24" rx="6" fill="#F8FAFC" stroke="#D4DCE6"/>
+    <text x="542.5" y="18" text-anchor="middle" fill="#252C38">Orca + Artesian</text>
+
+    <rect x="608.5" y="2" width="102" height="24" rx="6" fill="#F8FAFC" stroke="#D4DCE6"/>
+    <text x="659.5" y="18" text-anchor="middle" fill="#4A5468">Apache-2.0</text>
+  </g>
+</svg>
